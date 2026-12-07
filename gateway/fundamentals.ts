@@ -1,8 +1,9 @@
-import type { Contract, IBApiNext } from "@stoqey/ib";
+import { SecType, type Contract, type IBApiNext } from "@stoqey/ib";
 import type { TimeRange } from "gloomberb/time-series";
 import type { Quote, PricePoint, TickerFinancials } from "gloomberb/types/financials";
 import type { BrokerContractRef } from "gloomberb/types/instrument";
 import { parseFinStatements, parseReportSnapshot } from "gloom-ibkr/fundamental-parser";
+import { normalizeIbkrSecType } from "./contracts";
 import { IBKR_DATA_TIMEOUT, withTimeout } from "./timeouts";
 
 export interface IbkrTickerFinancialsContext {
@@ -57,11 +58,12 @@ export async function loadIbkrTickerFinancials(
     "resolveContract",
   );
 
+  const supportsFundamentals = !contract.secType || normalizeIbkrSecType(contract.secType) === SecType.STK;
   const [quote, priceHistory, snapshotXml, statementsXml] = await Promise.all([
     context.getQuote(ticker, exchange, instrument),
-    context.getPriceHistory(ticker, exchange, "1Y", instrument),
-    context.fetchFundamentalData(contract, "ReportSnapshot"),
-    context.fetchFundamentalData(contract, "ReportsFinStatements"),
+    context.getPriceHistory(ticker, exchange, "1Y", instrument).catch(() => [] as PricePoint[]),
+    supportsFundamentals ? context.fetchFundamentalData(contract, "ReportSnapshot") : Promise.resolve(null),
+    supportsFundamentals ? context.fetchFundamentalData(contract, "ReportsFinStatements") : Promise.resolve(null),
   ]);
 
   const fundamentals = snapshotXml ? parseReportSnapshot(snapshotXml) : {};

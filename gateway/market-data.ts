@@ -1,6 +1,7 @@
 import {
   IBApiTickType,
   MarketDataType,
+  SecType,
   type Contract,
   type ContractDetails,
 } from "@stoqey/ib";
@@ -8,6 +9,13 @@ import type { QuoteSubscriptionTarget } from "gloomberb/types/data-provider";
 import type { Quote } from "gloomberb/types/financials";
 import { normalizeSymbol } from "gloomberb/utils";
 import type { IbkrGatewayConfig } from "gloom-ibkr/gateway-types";
+import {
+  firstNonSmartExchange,
+  formatContractDisplayName,
+  nonSmartExchange,
+  normalizeIbkrSecType,
+  usesSmartRouting,
+} from "./contracts";
 import { getIbkrPriceDivisor, normalizeIbkrPriceValue } from "./price-normalization";
 
 export interface TickByTickAllLast {
@@ -70,11 +78,38 @@ export function hasDelayedMarketData(
   ].some((tickType) => marketData.has(tickType));
 }
 
-function firstNonSmartExchange(value?: string): string | undefined {
-  return value
-    ?.split(",")
-    .map((entry) => entry.trim())
-    .find((entry) => entry.length > 0 && entry !== "SMART");
+function ibkrInstrumentType(secType?: string): string | undefined {
+  switch (normalizeIbkrSecType(secType)) {
+    case SecType.FUT:
+    case SecType.CONTFUT:
+      return "FUTURE";
+    case SecType.OPT:
+    case SecType.FOP:
+      return "OPTION";
+    case SecType.IND:
+      return "INDEX";
+    case SecType.CASH:
+      return "CURRENCY";
+    case SecType.CRYPTO:
+      return "CRYPTO";
+    case SecType.BOND:
+    case SecType.BILL:
+    case SecType.FIXED:
+      return "BOND";
+    case SecType.STK:
+      return "EQUITY";
+    default:
+      return secType?.trim().toUpperCase() || undefined;
+  }
+}
+
+function positivePriceTick(
+  marketData: ReadonlyMap<number, { value?: number; ingressTm: number }>,
+  tickType: number,
+  priceDivisor: number,
+): number | undefined {
+  const normalized = normalizeIbkrPriceValue(marketData.get(tickType)?.value, priceDivisor);
+  return normalized != null && normalized > 0 ? normalized : undefined;
 }
 
 function resolveIbkrListingExchange(
@@ -82,17 +117,17 @@ function resolveIbkrListingExchange(
   contract: Contract,
   details: ContractDetails,
 ): string | undefined {
-  return current?.listingExchangeName
-    ?? contract.primaryExch
+  return nonSmartExchange(current?.listingExchangeName)
+    ?? nonSmartExchange(contract.primaryExch)
+    ?? nonSmartExchange(contract.exchange)
     ?? firstNonSmartExchange(details.validExchanges)
-    ?? (current?.exchangeName !== "SMART" ? current?.exchangeName : undefined)
-    ?? (contract.exchange !== "SMART" ? contract.exchange : undefined);
+    ?? nonSmartExchange(current?.exchangeName);
 }
 
 function resolveIbkrRoutingExchange(current: Quote | undefined, contract: Contract): string | undefined {
   return current?.routingExchangeName
-    ?? contract.exchange
-    ?? "SMART";
+    ?? (contract.exchange?.trim() || undefined)
+    ?? (usesSmartRouting(contract.secType) ? "SMART" : undefined);
 }
 
 function ibkrVenueFields(
@@ -151,6 +186,7 @@ export function applyTickByTickAllLastToQuote(
   const change = previousClose != null ? nextPrice - previousClose : current?.change ?? 0;
   return {
     symbol: current?.symbol ?? contract.localSymbol ?? contract.symbol ?? "",
+    instrumentType: current?.instrumentType ?? ibkrInstrumentType(contract.secType),
     providerId: "ibkr",
     price: nextPrice,
     currency: current?.currency ?? contract.currency ?? "USD",
@@ -160,7 +196,7 @@ export function applyTickByTickAllLastToQuote(
     high52w: current?.high52w,
     low52w: current?.low52w,
     volume: current?.volume,
-    name: current?.name ?? details.longName ?? details.marketName ?? contract.symbol,
+    name: current?.name ?? formatContractDisplayName(details, contract.localSymbol ?? contract.symbol ?? ""),
     lastUpdated: tick.time ? tick.time * 1000 : Date.now(),
     ...ibkrVenueFields(current, contract, details),
     preMarketPrice: current?.preMarketPrice,
@@ -205,64 +241,57 @@ export function marketDataToQuote(
   marketData: ReadonlyMap<number, { value?: number; ingressTm: number }>,
 ): Quote {
   const priceDivisor = getIbkrPriceDivisor(contract, details);
-  const mark = normalizeIbkrPriceValue(marketData.get(IBApiTickType.MARK_PRICE)?.value, priceDivisor);
-  const last = normalizeIbkrPriceValue(
-    marketData.get(IBApiTickType.LAST)?.value
-    ?? marketData.get(IBApiTickType.DELAYED_LAST)?.value
-    ?? marketData.get(IBApiTickType.MARK_PRICE)?.value
-    ?? marketData.get(IBApiTickType.CLOSE)?.value,
-    priceDivisor,
-  );
+  const mark = positivePriceTick(marketData, IBApiTickType.MARK_PRICE, priceDivisor);
+  const bid = positivePriceTick(marketData, IBApiTickType.BID, priceDivisor)
+    ?? positivePriceTick(marketData, IBApiTickType.DELAYED_BID, priceDivisor);
+  const ask = positivePriceTick(marketData, IBApiTickType.ASK, priceDivisor)
+    ?? positivePriceTick(marketData, IBApiTickType.DELAYED_ASK, priceDivisor);
+  const midpoint = bid != null && ask != null ? (bid + ask) / 2 : undefined;
+  const last = positivePriceTick(marketData, IBApiTickType.LAST, priceDivisor)
+    ?? positivePriceTick(marketData, IBApiTickType.DELAYED_LAST, priceDivisor)
+    ?? mark
+    ?? positivePriceTick(marketData, IBApiTickType.CLOSE, priceDivisor)
+    ?? positivePriceTick(marketData, IBApiTickType.DELAYED_CLOSE, priceDivisor)
+    ?? midpoint;
   if (last == null || last <= 0) {
     throw new Error(`No valid market data for ${contract.symbol || contract.localSymbol || contract.conId}`);
   }
-  const close = normalizeIbkrPriceValue(
-    marketData.get(IBApiTickType.CLOSE)?.value
-      ?? marketData.get(IBApiTickType.DELAYED_CLOSE)?.value
-      ?? last,
-    priceDivisor,
-  ) ?? last;
+  const close = positivePriceTick(marketData, IBApiTickType.CLOSE, priceDivisor)
+    ?? positivePriceTick(marketData, IBApiTickType.DELAYED_CLOSE, priceDivisor)
+    ?? last;
   const change = last - close;
   const ingressTm = marketData.get(IBApiTickType.LAST)?.ingressTm
     ?? marketData.get(IBApiTickType.DELAYED_LAST)?.ingressTm
     ?? marketData.get(IBApiTickType.MARK_PRICE)?.ingressTm
+    ?? marketData.get(IBApiTickType.CLOSE)?.ingressTm
+    ?? marketData.get(IBApiTickType.DELAYED_CLOSE)?.ingressTm
     ?? Date.now();
+  const displaySymbol = contract.localSymbol || contract.symbol || "";
 
   return {
-    symbol: contract.localSymbol || contract.symbol || "",
+    symbol: displaySymbol,
+    instrumentType: ibkrInstrumentType(contract.secType),
     price: last,
     currency: contract.currency || "USD",
     change,
     changePercent: close ? (change / close) * 100 : 0,
     previousClose: close,
-    high52w: normalizeIbkrPriceValue(marketData.get(IBApiTickType.HIGH_52_WEEK)?.value, priceDivisor),
-    low52w: normalizeIbkrPriceValue(marketData.get(IBApiTickType.LOW_52_WEEK)?.value, priceDivisor),
+    high52w: positivePriceTick(marketData, IBApiTickType.HIGH_52_WEEK, priceDivisor),
+    low52w: positivePriceTick(marketData, IBApiTickType.LOW_52_WEEK, priceDivisor),
     volume: marketData.get(IBApiTickType.VOLUME)?.value ?? marketData.get(IBApiTickType.DELAYED_VOLUME)?.value,
-    name: details.longName || details.marketName || contract.symbol,
+    name: formatContractDisplayName(details, displaySymbol),
     lastUpdated: ingressTm,
     ...ibkrVenueFields(undefined, contract, details),
-    bid: normalizeIbkrPriceValue(
-      marketData.get(IBApiTickType.BID)?.value ?? marketData.get(IBApiTickType.DELAYED_BID)?.value,
-      priceDivisor,
-    ),
-    ask: normalizeIbkrPriceValue(
-      marketData.get(IBApiTickType.ASK)?.value ?? marketData.get(IBApiTickType.DELAYED_ASK)?.value,
-      priceDivisor,
-    ),
+    bid,
+    ask,
     bidSize: marketData.get(IBApiTickType.BID_SIZE)?.value ?? marketData.get(IBApiTickType.DELAYED_BID_SIZE)?.value,
     askSize: marketData.get(IBApiTickType.ASK_SIZE)?.value ?? marketData.get(IBApiTickType.DELAYED_ASK_SIZE)?.value,
-    open: normalizeIbkrPriceValue(
-      marketData.get(IBApiTickType.OPEN)?.value ?? marketData.get(IBApiTickType.DELAYED_OPEN)?.value,
-      priceDivisor,
-    ),
-    high: normalizeIbkrPriceValue(
-      marketData.get(IBApiTickType.HIGH)?.value ?? marketData.get(IBApiTickType.DELAYED_HIGH)?.value,
-      priceDivisor,
-    ),
-    low: normalizeIbkrPriceValue(
-      marketData.get(IBApiTickType.LOW)?.value ?? marketData.get(IBApiTickType.DELAYED_LOW)?.value,
-      priceDivisor,
-    ),
+    open: positivePriceTick(marketData, IBApiTickType.OPEN, priceDivisor)
+      ?? positivePriceTick(marketData, IBApiTickType.DELAYED_OPEN, priceDivisor),
+    high: positivePriceTick(marketData, IBApiTickType.HIGH, priceDivisor)
+      ?? positivePriceTick(marketData, IBApiTickType.DELAYED_HIGH, priceDivisor),
+    low: positivePriceTick(marketData, IBApiTickType.LOW, priceDivisor)
+      ?? positivePriceTick(marketData, IBApiTickType.DELAYED_LOW, priceDivisor),
     mark,
   };
 }

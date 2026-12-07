@@ -1,5 +1,7 @@
 export const IBKR_DATA_TIMEOUT = 8_000;
 export const IBKR_PNL_TIMEOUT = 3_000;
+/** Keep interactive broker search inside the host's 800ms budget. */
+export const IBKR_SEARCH_TIMEOUT = 650;
 
 /** Wrap a promise with a timeout so that IBKR calls don't hang indefinitely. */
 export function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {

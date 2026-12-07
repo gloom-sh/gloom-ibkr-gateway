@@ -151,7 +151,11 @@ export async function previewNativeIbkrOrder(
   request: BrokerOrderRequest,
 ): Promise<BrokerOrderPreview> {
   await context.connect(config);
-  const contract = await context.resolveContract(request.contract.symbol, request.contract.exchange || "", request.contract);
+  const contract = await context.resolveContract(
+    request.contract.localSymbol || request.contract.symbol,
+    request.contract.exchange || "",
+    request.contract,
+  );
   const rawApi = context.getRawApi();
   const orderId = await context.getNextValidOrderId();
   const order = buildIbkrOrder(request, true);
@@ -165,7 +169,11 @@ export async function placeNativeIbkrOrder(
   request: BrokerOrderRequest,
 ): Promise<BrokerOrder> {
   await context.connect(config);
-  const contract = await context.resolveContract(request.contract.symbol, request.contract.exchange || "", request.contract);
+  const contract = await context.resolveContract(
+    request.contract.localSymbol || request.contract.symbol,
+    request.contract.exchange || "",
+    request.contract,
+  );
   const order = buildIbkrOrder(request, false);
   const rawApi = context.getRawApi();
   const orderId = await context.getNextValidOrderId();
@@ -190,7 +198,11 @@ export async function modifyNativeIbkrOrder(
   request: BrokerOrderRequest,
 ): Promise<BrokerOrder> {
   await context.connect(config);
-  const contract = await context.resolveContract(request.contract.symbol, request.contract.exchange || "", request.contract);
+  const contract = await context.resolveContract(
+    request.contract.localSymbol || request.contract.symbol,
+    request.contract.exchange || "",
+    request.contract,
+  );
   const rawApi = context.getRawApi();
   const order = buildIbkrOrder({ ...request }, false);
 

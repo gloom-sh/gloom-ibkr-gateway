@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import type { TickerRecord } from "gloomberb/types/ticker";
 import type { BrokerContractRef, InstrumentSearchResult } from "gloomberb/types/instrument";
 import type { BrokerOrder, BrokerOrderPreview, BrokerOrderRequest } from "gloomberb/types/trading";
+import { nonSmartExchange, normalizeIbkrSecType, usesSmartRouting } from "../gateway/routing";
 
 export interface TradeTicketState {
   draft: BrokerOrderRequest;
@@ -67,14 +68,18 @@ export function normalizeContract(ticker: TickerRecord): BrokerContractRef {
     ?? ticker.metadata.broker_contracts?.[0];
   if (brokerContract) return brokerContract;
 
+  const secType = normalizeIbkrSecType(ticker.metadata.assetCategory) ?? "STK";
+  const smart = usesSmartRouting(secType);
+  const exchange = nonSmartExchange(ticker.metadata.exchange);
+
   return {
     brokerId: "ibkr",
     symbol: ticker.metadata.ticker,
     localSymbol: ticker.metadata.ticker,
-    secType: ticker.metadata.assetCategory || "STK",
-    exchange: ticker.metadata.exchange || "SMART",
-    primaryExchange: ticker.metadata.exchange || undefined,
-    currency: ticker.metadata.currency || "USD",
+    secType,
+    exchange: exchange ?? (smart ? "SMART" : undefined),
+    primaryExchange: exchange,
+    currency: ticker.metadata.currency || (smart ? "USD" : undefined),
   };
 }
 
@@ -198,15 +203,18 @@ export function setTradeTicketInstrument(
   result: InstrumentSearchResult,
   ticker?: TickerRecord | null,
 ): void {
+  const secType = normalizeIbkrSecType(result.type) ?? "STK";
+  const smart = usesSmartRouting(secType);
+  const exchange = nonSmartExchange(result.exchange);
   const contract = result.brokerContract ?? {
     brokerId: "ibkr",
     brokerInstanceId: result.brokerInstanceId,
     symbol: result.symbol,
     localSymbol: result.symbol,
-    exchange: result.exchange || "SMART",
-    primaryExchange: result.primaryExchange,
-    currency: result.currency || "USD",
-    secType: result.type || "STK",
+    exchange: exchange ?? (smart ? "SMART" : undefined),
+    primaryExchange: nonSmartExchange(result.primaryExchange),
+    currency: result.currency || (smart ? "USD" : undefined),
+    secType,
   };
 
   updateTicketState(symbol, ticker, (current) => ({

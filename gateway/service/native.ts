@@ -43,6 +43,7 @@ import {
   getIbkrPrimaryContractDetails,
   resolveIbkrContract,
   searchIbkrInstruments,
+  type CachedFuturesSearchEntry,
   type IbkrInstrumentLookupContext,
 } from "../instrument-lookup";
 import {
@@ -92,6 +93,15 @@ export function setResolvedIbkrGatewayListener(listener: ResolvedGatewayListener
   resolvedGatewayListener = listener;
 }
 
+function instrumentDedupKey(instrument?: BrokerContractRef | null): string {
+  if (!instrument) return "";
+  return String(
+    instrument.conId
+    ?? instrument.localSymbol
+    ?? `${instrument.symbol}:${instrument.secType ?? ""}:${instrument.exchange ?? ""}`,
+  );
+}
+
 export class IbkrGatewayService {
   private api: IBApiNext | null = null;
   private configKey: string | null = null;
@@ -104,6 +114,8 @@ export class IbkrGatewayService {
   private autoMarketData = true;
   /** Dedup in-flight requests: reuse pending promises for the same key. */
   private pendingRequests = new Map<string, Promise<any>>();
+  private readonly contractDetailsByConId = new Map<number, ContractDetails>();
+  private readonly futuresSearchCache = new Map<string, CachedFuturesSearchEntry>();
   private readonly clientLocks: IbkrClientLockManager;
   private connectionNote?: string;
   private resolvedConnection: ResolvedIbkrGatewayConnection | null = null;
@@ -179,6 +191,8 @@ export class IbkrGatewayService {
     this.activeMarketDataType = MarketDataType.REALTIME;
     this.connectionNote = undefined;
     this.resolvedConnection = null;
+    this.contractDetailsByConId.clear();
+    this.futuresSearchCache.clear();
     await this.clientLocks.release();
     this.updateSnapshot({
       ...this.snapshot,
@@ -204,6 +218,7 @@ export class IbkrGatewayService {
     return loadIbkrPositions({
       api: this.api!,
       instanceId: this.instanceId,
+      contractDetailsByConId: this.contractDetailsByConId,
     });
   }
 
@@ -213,7 +228,7 @@ export class IbkrGatewayService {
     exchange = "",
     instrument?: BrokerContractRef | null,
   ): Promise<Quote> {
-    return this.dedup(`quote:${ticker}:${exchange}`, async () => {
+    return this.dedup(`quote:${ticker}:${exchange}:${instrumentDedupKey(instrument)}`, async () => {
       await this.connect(config);
       const contract = await withTimeout(this.resolveContract(ticker, exchange, instrument ?? null), IBKR_DATA_TIMEOUT, "resolveContract");
       const details = await withTimeout(this.getPrimaryContractDetails(contract), IBKR_DATA_TIMEOUT, "getContractDetails");
@@ -242,7 +257,7 @@ export class IbkrGatewayService {
     exchange = "",
     instrument?: BrokerContractRef | null,
   ): Promise<TickerFinancials> {
-    return this.dedup(`financials:${ticker}:${exchange}`, async () => {
+    return this.dedup(`financials:${ticker}:${exchange}:${instrumentDedupKey(instrument)}`, async () => {
       await this.connect(config);
       return loadIbkrTickerFinancials({
         resolveContract: (symbol, requestExchange, requestInstrument) => this.resolveContract(symbol, requestExchange, requestInstrument),
@@ -266,7 +281,7 @@ export class IbkrGatewayService {
     range: TimeRange,
     instrument?: BrokerContractRef | null,
   ): Promise<PricePoint[]> {
-    return this.dedup(`history:${ticker}:${exchange}:${range}`, async () => {
+    return this.dedup(`history:${ticker}:${exchange}:${range}:${instrumentDedupKey(instrument)}`, async () => {
       await this.connect(config);
       return loadIbkrPriceHistory(this.getHistoryRequestContext(), {
         ticker,
@@ -303,7 +318,7 @@ export class IbkrGatewayService {
     resolution: ManualChartResolution,
     instrument?: BrokerContractRef | null,
   ): Promise<PricePoint[]> {
-    return this.dedup(`history:${ticker}:${exchange}:${bufferRange}:${resolution}`, async () => {
+    return this.dedup(`history:${ticker}:${exchange}:${bufferRange}:${resolution}:${instrumentDedupKey(instrument)}`, async () => {
       await this.connect(config);
       return loadIbkrPriceHistoryForResolution(this.getHistoryRequestContext(), {
         ticker,
@@ -324,7 +339,7 @@ export class IbkrGatewayService {
     barSize: string,
     instrument?: BrokerContractRef | null,
   ): Promise<PricePoint[]> {
-    const key = `detail:${ticker}:${exchange}:${barSize}:${startDate.getTime()}:${endDate.getTime()}`;
+    const key = `detail:${ticker}:${exchange}:${barSize}:${startDate.getTime()}:${endDate.getTime()}:${instrumentDedupKey(instrument)}`;
     return this.dedup(key, async () => {
       await this.connect(config);
       return loadIbkrDetailedPriceHistory(this.getHistoryRequestContext(), {
@@ -508,13 +523,15 @@ export class IbkrGatewayService {
   }
 
   private async getPrimaryContractDetails(contract: Contract): Promise<ContractDetails> {
-    return getIbkrPrimaryContractDetails(this.api!, contract);
+    return getIbkrPrimaryContractDetails(this.api!, contract, this.contractDetailsByConId);
   }
 
   private getInstrumentLookupContext(): IbkrInstrumentLookupContext {
     return {
       api: this.api!,
       instanceId: this.instanceId,
+      contractDetailsByConId: this.contractDetailsByConId,
+      futuresSearchCache: this.futuresSearchCache,
     };
   }
 

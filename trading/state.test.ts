@@ -5,8 +5,10 @@ import {
   clearTradingDraft,
   getTradeTicketState,
   loadOrderIntoDraft,
+  normalizeContract,
   prefillTradeFromTicker,
   removeBrokerInstanceFromTradingState,
+  setTradeTicketInstrument,
 } from "./state";
 
 function createTicker(symbol: string, brokerInstanceId?: string): TickerRecord {
@@ -105,5 +107,47 @@ describe("ibkr trading state", () => {
     expect(getTradeTicketState("AMD", amd).draft.contract.brokerInstanceId).toBeUndefined();
     expect(getTradeTicketState("AAPL", aapl).brokerInstanceId).toBe("ibkr-live");
     expect(getTradeTicketState("AAPL", aapl).draft.contract.brokerInstanceId).toBe("ibkr-live");
+  });
+
+  test("does not default futures contracts to SMART or USD when building a trade ticket", () => {
+    const fdxsWithoutRef: TickerRecord = {
+      metadata: {
+        ticker: "FDXS 20261218 M",
+        exchange: "",
+        currency: "",
+        name: "Micro-DAX Futures",
+        assetCategory: "FUT",
+        portfolios: [],
+        watchlists: [],
+        positions: [],
+        broker_contracts: [],
+        custom: {},
+        tags: [],
+      },
+    };
+
+    expect(normalizeContract(fdxsWithoutRef)).toMatchObject({
+      symbol: "FDXS 20261218 M",
+      localSymbol: "FDXS 20261218 M",
+      secType: "FUT",
+      exchange: undefined,
+      currency: undefined,
+    });
+
+    setTradeTicketInstrument("FDXS 20261218 M", {
+      providerId: "ibkr",
+      symbol: "FDXS 20261218 M",
+      name: "Micro-DAX Futures (Dec 2026)",
+      exchange: "EUREX",
+      type: "FUT",
+      currency: "EUR",
+    }, fdxsWithoutRef);
+
+    expect(getTradeTicketState("FDXS 20261218 M", fdxsWithoutRef).draft.contract).toMatchObject({
+      symbol: "FDXS 20261218 M",
+      secType: "FUT",
+      exchange: "EUREX",
+      currency: "EUR",
+    });
   });
 });
