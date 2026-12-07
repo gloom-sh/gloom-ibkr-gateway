@@ -14,7 +14,6 @@ import { ChoiceDialog, InputDialog } from "gloom-ibkr/dialogs";
 import type { ibkrGatewayManager } from "../../gateway/service";
 import { refreshGatewayData } from "../../gateway/helpers";
 import { usesSmartRouting } from "../../gateway/routing";
-import { IBKR_DATA_TIMEOUT } from "../../gateway/timeouts";
 import {
   getTradeTicketState,
   setTradeTicketBusy,
@@ -207,11 +206,7 @@ export function useTradeTabActions({
     try {
       setTradeTicketBusy(symbol, true, ticker);
       await gatewayService.connect(normalizedConfig.gateway);
-      const results = (await gatewayService.searchInstruments(
-        search,
-        normalizedConfig.gateway,
-        IBKR_DATA_TIMEOUT,
-      )).map((result) => ({
+      const results = (await gatewayService.searchInstruments(search, normalizedConfig.gateway)).map((result) => ({
         ...result,
         brokerInstanceId: result.brokerInstanceId ?? selectedInstance.id,
         brokerLabel: result.brokerLabel ?? selectedInstance.label,

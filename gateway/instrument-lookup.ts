@@ -359,9 +359,19 @@ export async function searchIbkrInstruments(
   const remainingBudget = () => Math.max(0, searchBudgetMs - (Date.now() - startedAt));
   const upperBase = baseQuery.toUpperCase();
 
-  const [descriptions, directMatchEntries, directFutures] = await Promise.all([
-    withTimeout(context.api.getMatchingSymbols(baseQuery), searchBudgetMs, "getMatchingSymbols")
-      .catch(() => [] as ContractDescription[]),
+  let matchingResult: ContractDescription[] | undefined;
+  const matchingPromise = withTimeout(
+    context.api.getMatchingSymbols(baseQuery),
+    IBKR_DATA_TIMEOUT,
+    "getMatchingSymbols",
+  )
+    .catch(() => [] as ContractDescription[])
+    .then((result) => {
+      matchingResult = result;
+      return result;
+    });
+
+  const [directMatchEntries, directFutures] = await Promise.all([
     withTimeout(
       getIbkrDirectContractMatchEntries(context, baseQuery, remainingBudget),
       searchBudgetMs,
@@ -377,6 +387,22 @@ export async function searchIbkrInstruments(
       isTradingClassMatch: false,
     })),
   ]);
+
+  // Cut symbol matching short at the 650ms budget only when futures or direct
+  // matches are already ready to return; otherwise wait up to IBKR_DATA_TIMEOUT
+  // so slower gateways still answer non-interactive callers like the trade ticket.
+  const hasReadyRows = directMatchEntries.length > 0 || directFutures.details.length > 0;
+  let descriptions: ContractDescription[];
+  if (matchingResult !== undefined) {
+    descriptions = matchingResult;
+  } else if (hasReadyRows) {
+    const waitMs = remainingBudget();
+    descriptions = waitMs > 0
+      ? await withTimeout(matchingPromise, waitMs, "getMatchingSymbols").catch(() => [] as ContractDescription[])
+      : [];
+  } else {
+    descriptions = await matchingPromise;
+  }
   const directMatches = directMatchEntries.map((entry) => entry.result);
 
   const collectedFutures: ContractDetails[] = [...directFutures.details];
