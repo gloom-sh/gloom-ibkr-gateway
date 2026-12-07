@@ -2,6 +2,7 @@ import { EventName, type Contract, type Order, type OrderState } from "@stoqey/i
 import type { BrokerContractRef } from "gloomberb/types/instrument";
 import type { BrokerOrder, BrokerOrderPreview, BrokerOrderRequest } from "gloomberb/types/trading";
 import type { IbkrGatewayConfig } from "gloom-ibkr/gateway-types";
+import { normalizeIbkrContract, normalizeIbkrExpiry } from "./contracts";
 import { buildIbkrOrder } from "./orders";
 
 const ORDER_ACK_TIMEOUT_MS = 10_000;
@@ -53,7 +54,7 @@ function previewIbkrOrder({
 
     rawApi.on(EventName.openOrder, onOpenOrder);
     rawApi.on(EventName.error, onError);
-    rawApi.placeOrder(orderId, contract, order);
+    rawApi.placeOrder(orderId, normalizeIbkrContract(contract), order);
   });
 }
 
@@ -104,7 +105,7 @@ function waitForIbkrOrderAcknowledgement({
     rawApi.on(EventName.openOrder, onOpenOrder);
     rawApi.on(EventName.orderStatus, onOrderStatus);
     rawApi.on(EventName.error, onError);
-    rawApi.placeOrder(orderId, contract, order);
+    rawApi.placeOrder(orderId, normalizeIbkrContract(contract), order);
   });
 }
 
@@ -127,7 +128,12 @@ function buildSubmittedOrderFallback(
     stopPrice: request.stopPrice,
     tif: request.tif,
     updatedAt: Date.now(),
-    contract: request.contract,
+    contract: request.contract.lastTradeDateOrContractMonth !== undefined
+      ? {
+          ...request.contract,
+          lastTradeDateOrContractMonth: normalizeIbkrExpiry(request.contract.lastTradeDateOrContractMonth),
+        }
+      : request.contract,
   };
 }
 

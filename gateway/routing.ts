@@ -47,3 +47,86 @@ export function firstNonSmartExchange(validExchanges?: string | null): string | 
     .map((entry) => entry.trim())
     .find((entry) => entry.length > 0 && entry.toUpperCase() !== "SMART");
 }
+
+export interface ParsedIbkrExpiry {
+  /** IBKR-accepted contract expiry formatted as `yyyyMMdd` or `yyyyMM`. */
+  date: string;
+  /** Optional expiry time stripped from a raw IBKR contract-details field (e.g. `13:00:00`). */
+  time?: string;
+  /** Optional time zone stripped from a raw IBKR contract-details field (e.g. `MET`). */
+  timeZone?: string;
+}
+
+const COMPACT_DATE_EXPIRY_RE = /^(\d{4})(\d{2})(\d{2})(?:(?:\s+(.*))|(?:[-T](\d{2}:\d{2}(?::\d{2})?.*)))?$/;
+const SEPARATED_DATE_EXPIRY_RE = /^(\d{4})[-/](\d{2})[-/](\d{2})(?:(?:\s+(.*))|(?:[-T](\d{2}:\d{2}(?::\d{2})?.*)))?$/;
+const COMPACT_MONTH_EXPIRY_RE = /^(\d{4})(\d{2})(?:(?:\s+(.*))|(?:[-T](\d{2}:\d{2}(?::\d{2})?.*)))?$/;
+const SEPARATED_MONTH_EXPIRY_RE = /^(\d{4})[-/](\d{2})(?:\s+(.*))?$/;
+const EXPIRY_TIME_PREFIX_RE = /^(\d{2}:\d{2}(?::\d{2})?)(?:\s*(.*))?$/;
+
+function isValidCalendarDate(year: number, month: number, day?: number): boolean {
+  if (month < 1 || month > 12) return false;
+  if (day === undefined) return true;
+  if (day < 1 || day > 31) return false;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  return (
+    check.getUTCFullYear() === year
+    && check.getUTCMonth() === month - 1
+    && check.getUTCDate() === day
+  );
+}
+
+function parseExpirySuffix(rawSuffix?: string): Pick<ParsedIbkrExpiry, "time" | "timeZone"> {
+  const trimmed = rawSuffix?.trim();
+  if (!trimmed) return {};
+  const timeMatch = EXPIRY_TIME_PREFIX_RE.exec(trimmed);
+  if (timeMatch) {
+    const time = timeMatch[1];
+    const timeZone = timeMatch[2]?.trim() || undefined;
+    return { time, ...(timeZone ? { timeZone } : {}) };
+  }
+  return { timeZone: trimmed };
+}
+
+/**
+ * Parses an IBKR `lastTradeDateOrContractMonth` value into the `yyyyMMdd` or
+ * `yyyyMM` string accepted by TWS/Gateway requests, splitting off any trailing
+ * expiry time or time zone (such as `"20261218 13:00:00 MET"`).
+ */
+export function parseIbkrExpiry(raw?: string | null): ParsedIbkrExpiry | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+
+  const dateMatch = COMPACT_DATE_EXPIRY_RE.exec(trimmed) ?? SEPARATED_DATE_EXPIRY_RE.exec(trimmed);
+  if (dateMatch) {
+    const [, year, month, day, spaceSuffix, timeSuffix] = dateMatch;
+    if (!isValidCalendarDate(Number(year), Number(month), Number(day))) {
+      return undefined;
+    }
+    return {
+      date: `${year}${month}${day}`,
+      ...parseExpirySuffix(spaceSuffix ?? timeSuffix),
+    };
+  }
+
+  const monthMatch = COMPACT_MONTH_EXPIRY_RE.exec(trimmed) ?? SEPARATED_MONTH_EXPIRY_RE.exec(trimmed);
+  if (monthMatch) {
+    const [, year, month, spaceSuffix, timeSuffix] = monthMatch;
+    if (!isValidCalendarDate(Number(year), Number(month))) {
+      return undefined;
+    }
+    return {
+      date: `${year}${month}`,
+      ...parseExpirySuffix(spaceSuffix ?? timeSuffix),
+    };
+  }
+
+  return undefined;
+}
+
+/**
+ * Normalizes an IBKR `lastTradeDateOrContractMonth` value to `yyyyMMdd` or
+ * `yyyyMM`, or `undefined` when empty or invalid.
+ */
+export function normalizeIbkrExpiry(raw?: string | null): string | undefined {
+  return parseIbkrExpiry(raw)?.date;
+}

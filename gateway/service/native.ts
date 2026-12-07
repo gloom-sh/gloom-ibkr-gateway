@@ -25,6 +25,7 @@ import {
 } from "../account-loaders";
 import { IbkrClientLockManager } from "../client-lock";
 import { bindIbkrConnectionEvents } from "../connection-events";
+import { normalizeIbkrContract, normalizeIbkrExpiry } from "../contracts";
 import {
   getIbkrHistoryCapabilities,
   IBKR_RESOLUTION_SUPPORT,
@@ -98,7 +99,7 @@ function instrumentDedupKey(instrument?: BrokerContractRef | null): string {
   return String(
     instrument.conId
     ?? instrument.localSymbol
-    ?? `${instrument.symbol}:${instrument.secType ?? ""}:${instrument.exchange ?? ""}`,
+    ?? `${instrument.symbol}:${instrument.secType ?? ""}:${instrument.exchange ?? ""}:${normalizeIbkrExpiry(instrument.lastTradeDateOrContractMonth) ?? ""}`,
   );
 }
 
@@ -230,7 +231,9 @@ export class IbkrGatewayService {
   ): Promise<Quote> {
     return this.dedup(`quote:${ticker}:${exchange}:${instrumentDedupKey(instrument)}`, async () => {
       await this.connect(config);
-      const contract = await withTimeout(this.resolveContract(ticker, exchange, instrument ?? null), IBKR_DATA_TIMEOUT, "resolveContract");
+      const contract = normalizeIbkrContract(
+        await withTimeout(this.resolveContract(ticker, exchange, instrument ?? null), IBKR_DATA_TIMEOUT, "resolveContract"),
+      );
       const details = await withTimeout(this.getPrimaryContractDetails(contract), IBKR_DATA_TIMEOUT, "getContractDetails");
       const marketData = await this.withMarketDataFallback(
         () => withTimeout(this.api!.getMarketDataSnapshot(contract, "", false), IBKR_DATA_TIMEOUT, "getMarketDataSnapshot"),

@@ -8,6 +8,7 @@ import {
 } from "@stoqey/ib";
 import type { QuoteSubscriptionTarget } from "gloomberb/types/data-provider";
 import type { Quote } from "gloomberb/types/financials";
+import { normalizeIbkrContract } from "./contracts";
 import {
   applyTickByTickAllLastToQuote,
   applyTickByTickBidAskToQuote,
@@ -108,10 +109,11 @@ export async function loadIbkrSeedQuote({
   withMarketDataFallback<T>(operation: () => Promise<T>): Promise<T>;
 }): Promise<Quote | null> {
   try {
+    const outgoingContract = normalizeIbkrContract(contract);
     const marketData = await withMarketDataFallback(
-      () => withTimeout(api.getMarketDataSnapshot(contract, "", false), IBKR_DATA_TIMEOUT, "getMarketDataSnapshot"),
+      () => withTimeout(api.getMarketDataSnapshot(outgoingContract, "", false), IBKR_DATA_TIMEOUT, "getMarketDataSnapshot"),
     );
-    const quote = marketDataToQuote(contract, details, marketData);
+    const quote = marketDataToQuote(outgoingContract, details, marketData);
     quote.providerId = "ibkr";
     quote.dataSource = quoteDataSource(marketData as IbkrMarketDataSnapshot, activeMarketDataType);
     return quote;
@@ -157,7 +159,7 @@ export function startIbkrTickByTickBidAskStream({
 
   rawApi.on(EventName.tickByTickBidAsk, handleBidAsk);
   rawApi.on(EventName.error, handleError);
-  rawApi.reqTickByTickData(reqId, contract, "BidAsk", 0, false);
+  rawApi.reqTickByTickData(reqId, normalizeIbkrContract(contract), "BidAsk", 0, false);
 
   return () => {
     rawApi.off(EventName.tickByTickBidAsk, handleBidAsk);

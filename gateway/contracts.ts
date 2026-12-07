@@ -9,15 +9,21 @@ import type { BrokerContractRef, InstrumentSearchResult } from "gloomberb/types/
 import {
   firstNonSmartExchange,
   nonSmartExchange,
+  normalizeIbkrExpiry,
   normalizeIbkrSecType,
+  parseIbkrExpiry,
   usesSmartRouting,
+  type ParsedIbkrExpiry,
 } from "./routing";
 
 export {
   firstNonSmartExchange,
   nonSmartExchange,
+  normalizeIbkrExpiry,
   normalizeIbkrSecType,
+  parseIbkrExpiry,
   usesSmartRouting,
+  type ParsedIbkrExpiry,
 } from "./routing";
 
 export interface FuturesTradingClassAlias {
@@ -91,7 +97,8 @@ export function isFuturesLocalSymbol(query: string): boolean {
 }
 
 export function formatContractExpiryLabel(raw?: string | null): string | undefined {
-  const match = /^(\d{4})(\d{2})/.exec(raw?.trim() ?? "");
+  const normalized = normalizeIbkrExpiry(raw);
+  const match = /^(\d{4})(\d{2})/.exec(normalized ?? "");
   if (!match) return undefined;
   const monthIndex = Number(match[2]) - 1;
   const monthName = MONTH_NAMES[monthIndex];
@@ -108,8 +115,9 @@ export function formatContractDisplayName(detail: ContractDetails, fallbackSymbo
     || fallbackSymbol;
   const secType = normalizeIbkrSecType(contract.secType);
   if (secType === SecType.FUT || secType === SecType.FOP) {
-    const expiryLabel = formatContractExpiryLabel(contract.lastTradeDateOrContractMonth);
-    const expiryPrefix = contract.lastTradeDateOrContractMonth?.trim().slice(0, 6);
+    const normalizedExpiry = normalizeIbkrExpiry(contract.lastTradeDateOrContractMonth);
+    const expiryLabel = formatContractExpiryLabel(normalizedExpiry);
+    const expiryPrefix = normalizedExpiry?.slice(0, 6);
     if (
       expiryLabel
       && !baseName.toLowerCase().includes(expiryLabel.toLowerCase())
@@ -121,6 +129,50 @@ export function formatContractDisplayName(detail: ContractDetails, fallbackSymbo
   return baseName;
 }
 
+/**
+ * Ensures an outgoing IBKR `Contract` carries a valid `yyyyMMdd` or `yyyyMM`
+ * expiry (or `undefined`), never a trailing time/zone suffix.
+ */
+export function normalizeIbkrContract(contract: Contract): Contract {
+  const normalizedExpiry = normalizeIbkrExpiry(contract.lastTradeDateOrContractMonth);
+  if (contract.lastTradeDateOrContractMonth === normalizedExpiry) {
+    return contract;
+  }
+  return {
+    ...contract,
+    lastTradeDateOrContractMonth: normalizedExpiry,
+  };
+}
+
+/**
+ * Normalizes incoming `ContractDetails` so `contract.lastTradeDateOrContractMonth`
+ * is always `yyyyMMdd` or `yyyyMM`, moving any trailing time/zone suffix from
+ * the raw field into `lastTradeTime` / `timeZoneId` when those fields are absent.
+ */
+export function normalizeIbkrContractDetails(detail: ContractDetails): ContractDetails {
+  const rawExpiry = detail.contract?.lastTradeDateOrContractMonth;
+  const parsed = parseIbkrExpiry(rawExpiry);
+  const normalizedExpiry = parsed?.date;
+  const nextLastTradeTime = detail.lastTradeTime?.trim() || parsed?.time;
+  const nextTimeZoneId = detail.timeZoneId?.trim() || parsed?.timeZone;
+  if (
+    detail.contract?.lastTradeDateOrContractMonth === normalizedExpiry
+    && detail.lastTradeTime === nextLastTradeTime
+    && detail.timeZoneId === nextTimeZoneId
+  ) {
+    return detail;
+  }
+  return {
+    ...detail,
+    contract: {
+      ...detail.contract,
+      lastTradeDateOrContractMonth: normalizedExpiry,
+    },
+    ...(nextLastTradeTime !== undefined ? { lastTradeTime: nextLastTradeTime } : {}),
+    ...(nextTimeZoneId !== undefined ? { timeZoneId: nextTimeZoneId } : {}),
+  };
+}
+
 function validExchangesExcludesSmart(validExchanges?: string | null): boolean {
   const venues = validExchanges
     ?.split(",")
@@ -130,14 +182,15 @@ function validExchangesExcludesSmart(validExchanges?: string | null): boolean {
 }
 
 export function toRoutableContract(contract: Contract, validExchanges?: string): Contract {
-  const secType = (normalizeIbkrSecType(contract.secType) as SecType | undefined) ?? contract.secType;
-  const primaryExch = nonSmartExchange(contract.primaryExch);
-  const directExchange = nonSmartExchange(contract.exchange);
+  const normalizedContract = normalizeIbkrContract(contract);
+  const secType = (normalizeIbkrSecType(normalizedContract.secType) as SecType | undefined) ?? normalizedContract.secType;
+  const primaryExch = nonSmartExchange(normalizedContract.primaryExch);
+  const directExchange = nonSmartExchange(normalizedContract.exchange);
   const validExchange = firstNonSmartExchange(validExchanges);
 
   if (!usesSmartRouting(secType)) {
     return {
-      ...contract,
+      ...normalizedContract,
       secType,
       exchange: directExchange ?? primaryExch ?? validExchange,
       primaryExch: undefined,
@@ -146,27 +199,27 @@ export function toRoutableContract(contract: Contract, validExchanges?: string):
 
   // Keep the route IBKR already resolved for SMART-eligible secTypes (for
   // example direct-venue-only listings whose validExchanges exclude SMART).
-  const rawExchange = contract.exchange?.trim();
+  const rawExchange = normalizedContract.exchange?.trim();
   const excludesSmart = validExchangesExcludesSmart(validExchanges);
   if (rawExchange) {
     if (rawExchange.toUpperCase() === "SMART") {
       if (excludesSmart) {
         return {
-          ...contract,
+          ...normalizedContract,
           secType,
           exchange: primaryExch ?? validExchange ?? rawExchange,
           primaryExch,
         };
       }
       return {
-        ...contract,
+        ...normalizedContract,
         secType,
         exchange: "SMART",
         primaryExch,
       };
     }
     return {
-      ...contract,
+      ...normalizedContract,
       secType,
       exchange: rawExchange,
       primaryExch,
@@ -175,7 +228,7 @@ export function toRoutableContract(contract: Contract, validExchanges?: string):
 
   if (excludesSmart) {
     return {
-      ...contract,
+      ...normalizedContract,
       secType,
       exchange: primaryExch ?? validExchange,
       primaryExch,
@@ -183,7 +236,7 @@ export function toRoutableContract(contract: Contract, validExchanges?: string):
   }
 
   return {
-    ...contract,
+    ...normalizedContract,
     secType,
     exchange: "SMART",
     primaryExch,
@@ -195,7 +248,7 @@ export function buildInstrumentSearchKey(result: InstrumentSearchResult): string
   if (typeof conId === "number" && Number.isFinite(conId) && conId > 0) {
     return `conid:${conId}`;
   }
-  const expiry = result.brokerContract?.lastTradeDateOrContractMonth ?? "";
+  const expiry = normalizeIbkrExpiry(result.brokerContract?.lastTradeDateOrContractMonth) ?? "";
   return `${result.symbol.toUpperCase()}|${result.exchange.toUpperCase()}|${result.type.toUpperCase()}|${expiry}`;
 }
 
@@ -221,7 +274,7 @@ export function contractToBrokerRef(
     exchange: contract.exchange?.trim() || undefined,
     primaryExchange: nonSmartExchange(contract.primaryExch),
     currency: contract.currency?.trim() || undefined,
-    lastTradeDateOrContractMonth: contract.lastTradeDateOrContractMonth?.trim() || undefined,
+    lastTradeDateOrContractMonth: normalizeIbkrExpiry(contract.lastTradeDateOrContractMonth),
     right: contract.right === OptionType.Call ? "C" : contract.right === OptionType.Put ? "P" : undefined,
     strike,
     multiplier,
@@ -248,7 +301,7 @@ export function brokerRefToContract(ref: BrokerContractRef): Contract {
     exchange: smart ? "SMART" : (directExchange ?? primaryExch),
     primaryExch: smart ? (primaryExch ?? directExchange) : undefined,
     currency: ref.currency?.trim() || (smart && !ref.conId ? "USD" : undefined),
-    lastTradeDateOrContractMonth: ref.lastTradeDateOrContractMonth,
+    lastTradeDateOrContractMonth: normalizeIbkrExpiry(ref.lastTradeDateOrContractMonth),
     right: ref.right === "C" ? OptionType.Call : ref.right === "P" ? OptionType.Put : undefined,
     strike,
     multiplier,
@@ -359,20 +412,21 @@ export function buildDirectContractCandidates(query: string): Contract[] {
       { localSymbol: trimmed, secType: SecType.FUT },
     ];
     if (alias) {
-      candidates.push(
-        {
+      const normalizedDate = normalizeIbkrExpiry(dateToken);
+      candidates.push({
+        symbol: alias.symbol,
+        tradingClass: alias.tradingClass,
+        localSymbol: trimmed,
+        secType: SecType.FUT,
+      });
+      if (normalizedDate) {
+        candidates.push({
           symbol: alias.symbol,
           tradingClass: alias.tradingClass,
-          localSymbol: trimmed,
+          lastTradeDateOrContractMonth: normalizedDate,
           secType: SecType.FUT,
-        },
-        {
-          symbol: alias.symbol,
-          tradingClass: alias.tradingClass,
-          lastTradeDateOrContractMonth: dateToken,
-          secType: SecType.FUT,
-        },
-      );
+        });
+      }
     } else {
       candidates.push({
         symbol: prefix,

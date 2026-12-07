@@ -20,7 +20,15 @@ import {
 } from "gloomberb/broker";
 import type { BrokerConnectionStatus } from "gloomberb/types/broker";
 import type { BrokerContractRef } from "gloomberb/types/instrument";
-import { brokerRefToContract, toRoutableContract } from "../contracts";
+import {
+  brokerRefToContract,
+  buildInstrumentSearchKey,
+  contractToBrokerRef,
+  normalizeIbkrContractDetails,
+  normalizeIbkrExpiry,
+  parseIbkrExpiry,
+  toRoutableContract,
+} from "../contracts";
 import { searchIbkrInstruments } from "../instrument-lookup";
 import {
   ibkrGatewayManager,
@@ -1880,5 +1888,506 @@ describe("IBKR futures routing, lookup, and search", () => {
     ]);
     expect(fdxsQuote).toMatchObject({ symbol: "FDXS 20261218 M", price: 23510, exchangeName: "EUREX", instrumentType: "FUTURE" });
     expect(esQuote).toMatchObject({ symbol: "ESZ6", price: 6120, exchangeName: "CME", instrumentType: "FUTURE" });
+  });
+
+  test("normalizes expiry dates and splits time/zone suffixes from contract details, refs, and search keys", () => {
+    expect(parseIbkrExpiry("20261218 13:00:00 MET")).toEqual({
+      date: "20261218",
+      time: "13:00:00",
+      timeZone: "MET",
+    });
+    expect(parseIbkrExpiry("20261218 16:00:00 US/Eastern")).toEqual({
+      date: "20261218",
+      time: "16:00:00",
+      timeZone: "US/Eastern",
+    });
+    expect(parseIbkrExpiry("20261218-13:00:00")).toEqual({
+      date: "20261218",
+      time: "13:00:00",
+    });
+    expect(parseIbkrExpiry("2026-12-18 13:00:00 MET")).toEqual({
+      date: "20261218",
+      time: "13:00:00",
+      timeZone: "MET",
+    });
+    expect(parseIbkrExpiry("202612 13:00:00 MET")).toEqual({
+      date: "202612",
+      time: "13:00:00",
+      timeZone: "MET",
+    });
+    expect(normalizeIbkrExpiry("20261218")).toBe("20261218");
+    expect(normalizeIbkrExpiry("202612")).toBe("202612");
+    expect(normalizeIbkrExpiry("2026-12")).toBe("202612");
+    expect(normalizeIbkrExpiry("2026121")).toBeUndefined();
+    expect(normalizeIbkrExpiry("202612180")).toBeUndefined();
+    expect(normalizeIbkrExpiry("20261318")).toBeUndefined();
+    expect(normalizeIbkrExpiry("20260230")).toBeUndefined();
+    expect(normalizeIbkrExpiry("not-a-date")).toBeUndefined();
+    expect(normalizeIbkrExpiry("   ")).toBeUndefined();
+
+    const rawDetail: ContractDetails = {
+      contract: {
+        conId: 867474049,
+        symbol: "DAX",
+        localSymbol: "FDXS 20261218 M",
+        secType: SecType.FUT,
+        exchange: "EUREX",
+        currency: "EUR",
+        lastTradeDateOrContractMonth: "20261218 13:00:00 MET",
+        multiplier: 1,
+        tradingClass: "FDXS",
+      },
+      longName: "Micro-DAX Futures",
+      validExchanges: "EUREX",
+    } as ContractDetails;
+
+    const normalizedDetail = normalizeIbkrContractDetails(rawDetail);
+    expect(normalizedDetail.contract.lastTradeDateOrContractMonth).toBe("20261218");
+    expect(normalizedDetail.lastTradeTime).toBe("13:00:00");
+    expect(normalizedDetail.timeZoneId).toBe("MET");
+
+    const ref = contractToBrokerRef(rawDetail.contract, "ibkr-1");
+    expect(ref.lastTradeDateOrContractMonth).toBe("20261218");
+    expect(toRoutableContract(rawDetail.contract, rawDetail.validExchanges).lastTradeDateOrContractMonth).toBe("20261218");
+    expect(brokerRefToContract({
+      ...ref,
+      lastTradeDateOrContractMonth: "20261218 13:00:00 MET",
+    }).lastTradeDateOrContractMonth).toBe("20261218");
+
+    expect(buildInstrumentSearchKey({
+      providerId: "ibkr",
+      symbol: "FDXS 20261218 M",
+      name: "Micro-DAX Futures",
+      exchange: "EUREX",
+      type: "FUT",
+      brokerContract: { brokerId: "ibkr", symbol: "DAX", lastTradeDateOrContractMonth: "20261218 13:00:00 MET" },
+    })).toBe(buildInstrumentSearchKey({
+      providerId: "ibkr",
+      symbol: "FDXS 20261218 M",
+      name: "Micro-DAX Futures",
+      exchange: "EUREX",
+      type: "FUT",
+      brokerContract: { brokerId: "ibkr", symbol: "DAX", lastTradeDateOrContractMonth: "20261218" },
+    }));
+  });
+
+  test("strips time/zone suffixes from FDXS 20261218 M details, positions, and saved refs across history, quotes, streams, lookup, and orders", async () => {
+    const assertValidOutgoingExpiry = (contract: Contract) => {
+      if (contract.lastTradeDateOrContractMonth == null || contract.lastTradeDateOrContractMonth === "") return;
+      if (!/^\d{6}(\d{2})?$/.test(contract.lastTradeDateOrContractMonth)) {
+        throw new Error(
+          `10372 lastTradeDateOrContractMonth: The date entered is invalid (${contract.lastTradeDateOrContractMonth}). The correct format is yyyyMM for a contract month or yyyyMMdd for a date.`,
+        );
+      }
+    };
+
+    const rawFdxsDetails: ContractDetails = {
+      contract: {
+        conId: 867474049,
+        symbol: "DAX",
+        localSymbol: "FDXS 20261218 M",
+        secType: SecType.FUT,
+        exchange: "EUREX",
+        currency: "EUR",
+        lastTradeDateOrContractMonth: "20261218 13:00:00 MET",
+        multiplier: 1,
+        tradingClass: "FDXS",
+      },
+      longName: "Micro-DAX Futures",
+      validExchanges: "EUREX",
+    } as ContractDetails;
+
+    const service = new IbkrGatewayService("ibkr-expiry");
+    const rawApi = createFakeRawApi();
+    const recorded = {
+      contractDetails: [] as Contract[],
+      historicalData: [] as Array<{ contract: Contract; duration: string; barSize: BarSizeSetting }>,
+      marketDataSnapshot: [] as Contract[],
+      marketDataStream: [] as Contract[],
+      tickByTickLast: [] as Contract[],
+    };
+    let nextOrderId = 801;
+
+    (service as any).connect = async () => {};
+    (service as any).api = {
+      isConnected: true,
+      api: rawApi,
+      nextReqId: 9101,
+      setMarketDataType() {},
+      getMatchingSymbols: async () => [],
+      getContractDetails: async (contract: Contract) => {
+        assertValidOutgoingExpiry(contract);
+        recorded.contractDetails.push(contract);
+        if (
+          contract.conId === 867474049
+          || (contract.secType === SecType.FUT && contract.localSymbol === "FDXS 20261218 M")
+          || (contract.secType === SecType.FUT && contract.symbol === "DAX" && contract.tradingClass === "FDXS")
+        ) {
+          return [rawFdxsDetails];
+        }
+        return [];
+      },
+      getPositions: () => of({
+        all: new Map([
+          ["DU12345", [{
+            account: "DU12345",
+            contract: {
+              conId: 867474049,
+              symbol: "DAX",
+              localSymbol: "FDXS 20261218 M",
+              secType: SecType.FUT,
+              exchange: "",
+              currency: "EUR",
+              lastTradeDateOrContractMonth: "20261218 13:00:00 MET",
+              multiplier: 1,
+              tradingClass: "FDXS",
+            },
+            pos: 1,
+            avgCost: 23400,
+          }]],
+        ]),
+      }),
+      getAccountUpdates: () => of({ all: { portfolio: new Map() } }),
+      getAllOpenOrders: async () => [{
+        orderId: 777,
+        contract: { ...rawFdxsDetails.contract },
+        order: { account: "DU12345", action: "BUY", orderType: "LMT", totalQuantity: 1, lmtPrice: 23400, tif: "DAY" },
+        orderState: { status: "Submitted" },
+      }],
+      getExecutionDetails: async () => [{
+        contract: { ...rawFdxsDetails.contract },
+        execution: { execId: "exec-1", orderId: 777, acctNumber: "DU12345", side: "BOT", shares: 1, price: 23410, exchange: "EUREX" },
+      }],
+      getHistoricalData: async (
+        contract: Contract,
+        _end: string,
+        duration: string,
+        barSize: BarSizeSetting,
+      ) => {
+        assertValidOutgoingExpiry(contract);
+        recorded.historicalData.push({ contract, duration, barSize });
+        return [
+          { time: "20261201", open: 23300, high: 23450, low: 23250, close: 23400, volume: 850 },
+          { time: "20261202", open: 23400, high: 23540, low: 23380, close: 23510, volume: 910 },
+        ];
+      },
+      getMarketDataSnapshot: async (contract: Contract) => {
+        assertValidOutgoingExpiry(contract);
+        recorded.marketDataSnapshot.push(contract);
+        return new Map([
+          [IBApiTickType.DELAYED_LAST, { value: 23510, ingressTm: 1_700_000_000_000 }],
+          [IBApiTickType.DELAYED_CLOSE, { value: 23400, ingressTm: 1_700_000_000_000 }],
+        ]);
+      },
+      getMarketData: (contract: Contract) => {
+        assertValidOutgoingExpiry(contract);
+        recorded.marketDataStream.push(contract);
+        return of({
+          all: new Map([
+            [IBApiTickType.DELAYED_LAST, { value: 23515, ingressTm: 1_700_000_005_000 }],
+            [IBApiTickType.DELAYED_CLOSE, { value: 23400, ingressTm: 1_700_000_005_000 }],
+          ]),
+        });
+      },
+      getTickByTickAllLastDataUpdates: (contract: Contract) => {
+        assertValidOutgoingExpiry(contract);
+        recorded.tickByTickLast.push(contract);
+        return new Subject();
+      },
+      getNextValidOrderId: async () => nextOrderId++,
+    };
+
+    // 1. Entry paths normalize the raw "20261218 13:00:00 MET" payload.
+    const searchRows = await service.searchInstruments("FDXS", gatewayConfig);
+    expect(searchRows[0]?.brokerContract?.lastTradeDateOrContractMonth).toBe("20261218");
+
+    const positions = await service.getPositions(gatewayConfig);
+    expect(positions[0]?.brokerContract?.lastTradeDateOrContractMonth).toBe("20261218");
+
+    const openOrders = await service.listOpenOrders(gatewayConfig);
+    expect(openOrders[0]?.contract.lastTradeDateOrContractMonth).toBe("20261218");
+
+    const executions = await service.listExecutions(gatewayConfig);
+    expect(executions[0]?.contract.lastTradeDateOrContractMonth).toBe("20261218");
+
+    // 2. Saved profile ref already carrying the legacy time/zone suffix works on every outgoing call.
+    const staleSavedRef: BrokerContractRef = {
+      brokerId: "ibkr",
+      brokerInstanceId: "ibkr-expiry",
+      conId: 867474049,
+      symbol: "DAX",
+      localSymbol: "FDXS 20261218 M",
+      secType: "FUT",
+      exchange: "EUREX",
+      currency: "EUR",
+      lastTradeDateOrContractMonth: "20261218 13:00:00 MET",
+      multiplier: "1",
+      tradingClass: "FDXS",
+    };
+
+    const histRange = await service.getPriceHistory("FDXS 20261218 M", gatewayConfig, "EUREX", "5Y", staleSavedRef);
+    const histResolution = await service.getPriceHistoryForResolution("FDXS 20261218 M", gatewayConfig, "EUREX", "ALL", "1wk", staleSavedRef);
+    const histMonthly = await service.getPriceHistoryForResolution("FDXS 20261218 M", gatewayConfig, "EUREX", "ALL", "1mo", staleSavedRef);
+    const histDetailed = await service.getDetailedPriceHistory(
+      "FDXS 20261218 M",
+      gatewayConfig,
+      "EUREX",
+      new Date("2026-11-01T00:00:00Z"),
+      new Date("2026-12-02T00:00:00Z"),
+      "1d",
+      staleSavedRef,
+    );
+    // Also verify the no-ref direct lookup path (adding series by hand without a stored ref).
+    const histNoRef = await service.getPriceHistoryForResolution("FDXS 20261218 M", gatewayConfig, "EUREX", "1M", "1d", null);
+
+    expect(histRange).toHaveLength(2);
+    expect(histResolution).toHaveLength(2);
+    expect(histMonthly).toHaveLength(2);
+    expect(histDetailed).toHaveLength(2);
+    expect(histNoRef).toHaveLength(2);
+
+    const quote = await service.getQuote("FDXS 20261218 M", gatewayConfig, "EUREX", staleSavedRef);
+    expect(quote.price).toBe(23510);
+
+    const streamed: any[] = [];
+    const unsubscribe = service.subscribeQuotes(
+      gatewayConfig,
+      [{ symbol: "FDXS 20261218 M", exchange: "EUREX", context: { instrument: staleSavedRef } }],
+      (_target, q) => streamed.push(q),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    unsubscribe();
+    expect(streamed.length).toBeGreaterThan(0);
+
+    await service.previewOrder(gatewayConfig, {
+      accountId: "DU12345",
+      action: "BUY",
+      orderType: "LMT",
+      quantity: 1,
+      limitPrice: 23500,
+      tif: "DAY",
+      contract: staleSavedRef,
+    });
+    await service.placeOrder(gatewayConfig, {
+      accountId: "DU12345",
+      action: "BUY",
+      orderType: "LMT",
+      quantity: 1,
+      limitPrice: 23500,
+      tif: "DAY",
+      contract: staleSavedRef,
+    });
+    await service.modifyOrder(gatewayConfig, 802, {
+      accountId: "DU12345",
+      action: "BUY",
+      orderType: "LMT",
+      quantity: 2,
+      limitPrice: 23510,
+      tif: "DAY",
+      contract: staleSavedRef,
+    });
+
+    // 3. No-conId saved ref with time/zone suffix matches during fallback lookup, while mismatched expiry still fails closed.
+    const { conId: _dropped, ...noConIdStaleRef } = staleSavedRef;
+    const noConIdOrder = await service.placeOrder(gatewayConfig, {
+      accountId: "DU12345",
+      action: "BUY",
+      orderType: "MKT",
+      quantity: 1,
+      tif: "DAY",
+      contract: noConIdStaleRef,
+    });
+    expect(noConIdOrder.orderId).toBe(803);
+
+    expect(recorded.historicalData).toHaveLength(5);
+    expect(recorded.historicalData.every((r) => r.contract.lastTradeDateOrContractMonth === "20261218")).toBe(true);
+    expect(recorded.marketDataSnapshot.every((c) => c.lastTradeDateOrContractMonth === "20261218")).toBe(true);
+    expect(recorded.marketDataStream.every((c) => c.lastTradeDateOrContractMonth === "20261218")).toBe(true);
+    expect(recorded.tickByTickLast.every((c) => c.lastTradeDateOrContractMonth === "20261218")).toBe(true);
+    expect(rawApi.tickByTickRequests.every((r) => r.contract.lastTradeDateOrContractMonth === "20261218")).toBe(true);
+    expect(rawApi.placedOrders).toHaveLength(4);
+    expect(rawApi.placedOrders.every((r) => r.contract.lastTradeDateOrContractMonth === "20261218")).toBe(true);
+  });
+
+  test("normalizes time/zone expiry suffixes on OPT and FOP contracts across details, history, quotes, and orders", async () => {
+    const rawOptDetails: ContractDetails = {
+      contract: {
+        conId: 991001,
+        symbol: "DAX",
+        localSymbol: "ODAX DEC 26 24000 C",
+        secType: SecType.OPT,
+        exchange: "EUREX",
+        primaryExch: "EUREX",
+        currency: "EUR",
+        lastTradeDateOrContractMonth: "20261218 13:00:00 MET",
+        right: OptionType.Call,
+        strike: 24000,
+        multiplier: 5,
+        tradingClass: "ODAX",
+      },
+      longName: "DAX Index Option",
+      validExchanges: "EUREX",
+    } as ContractDetails;
+    const rawFopDetails: ContractDetails = {
+      contract: {
+        conId: 991002,
+        symbol: "ES",
+        localSymbol: "ESZ6 C6000",
+        secType: SecType.FOP,
+        exchange: "CME",
+        currency: "USD",
+        lastTradeDateOrContractMonth: "20261218 08:30:00 US/Central",
+        right: OptionType.Call,
+        strike: 6000,
+        multiplier: 50,
+        tradingClass: "ES",
+      },
+      longName: "E-Mini S&P 500 Futures Option",
+      validExchanges: "CME",
+    } as ContractDetails;
+
+    const service = new IbkrGatewayService("ibkr-opt-fop");
+    const rawApi = createFakeRawApi();
+    const seenContracts: Contract[] = [];
+    let nextOrderId = 901;
+
+    (service as any).connect = async () => {};
+    (service as any).api = {
+      isConnected: true,
+      api: rawApi,
+      setMarketDataType() {},
+      getContractDetails: async (contract: Contract) => {
+        seenContracts.push(contract);
+        if (contract.conId === 991001 || contract.localSymbol === "ODAX DEC 26 24000 C") return [rawOptDetails];
+        if (contract.conId === 991002 || contract.localSymbol === "ESZ6 C6000") return [rawFopDetails];
+        return [];
+      },
+      getHistoricalData: async (contract: Contract) => {
+        seenContracts.push(contract);
+        return [{ time: "20261202", open: 100, high: 110, low: 95, close: 105, volume: 12 }];
+      },
+      getMarketDataSnapshot: async (contract: Contract) => {
+        seenContracts.push(contract);
+        return new Map([
+          [IBApiTickType.DELAYED_LAST, { value: 105, ingressTm: 1_700_000_000_000 }],
+          [IBApiTickType.DELAYED_CLOSE, { value: 100, ingressTm: 1_700_000_000_000 }],
+        ]);
+      },
+      getNextValidOrderId: async () => nextOrderId++,
+      getAllOpenOrders: async () => [],
+    };
+
+    const optRef: BrokerContractRef = {
+      brokerId: "ibkr",
+      conId: 991001,
+      symbol: "DAX",
+      localSymbol: "ODAX DEC 26 24000 C",
+      secType: "OPT",
+      exchange: "EUREX",
+      currency: "EUR",
+      lastTradeDateOrContractMonth: "20261218 13:00:00 MET",
+      right: "C",
+      strike: 24000,
+      multiplier: "5",
+      tradingClass: "ODAX",
+    };
+    const fopRef: BrokerContractRef = {
+      brokerId: "ibkr",
+      conId: 991002,
+      symbol: "ES",
+      localSymbol: "ESZ6 C6000",
+      secType: "FOP",
+      exchange: "",
+      currency: "USD",
+      lastTradeDateOrContractMonth: "20261218 08:30:00 US/Central",
+      right: "C",
+      strike: 6000,
+      multiplier: "50",
+      tradingClass: "ES",
+    };
+
+    await service.getQuote("ODAX DEC 26 24000 C", gatewayConfig, "EUREX", optRef);
+    await service.getPriceHistory("ODAX DEC 26 24000 C", gatewayConfig, "EUREX", "1M", optRef);
+    await service.placeOrder(gatewayConfig, {
+      accountId: "DU12345",
+      action: "BUY",
+      orderType: "LMT",
+      quantity: 1,
+      limitPrice: 100,
+      tif: "DAY",
+      contract: optRef,
+    });
+
+    await service.getQuote("ESZ6 C6000", gatewayConfig, "", fopRef);
+    await service.getPriceHistory("ESZ6 C6000", gatewayConfig, "", "1M", fopRef);
+    await service.placeOrder(gatewayConfig, {
+      accountId: "DU12345",
+      action: "BUY",
+      orderType: "LMT",
+      quantity: 1,
+      limitPrice: 100,
+      tif: "DAY",
+      contract: fopRef,
+    });
+
+    const expiryContracts = [
+      ...seenContracts.filter((c) => c.lastTradeDateOrContractMonth !== undefined),
+      ...rawApi.placedOrders.map((r) => r.contract),
+    ];
+    expect(expiryContracts.length).toBeGreaterThanOrEqual(6);
+    expect(expiryContracts.every((c) => c.lastTradeDateOrContractMonth === "20261218")).toBe(true);
+    expect(rawApi.placedOrders[1]?.contract.exchange).toBe("CME");
+  });
+
+  test("encodes a valid yyyyMMdd expiry in the TWS REQ_HISTORICAL_DATA wire frame", async () => {
+    const { Encoder } = await import("@stoqey/ib/dist/core/io/encoder");
+    const sentFrames: unknown[][] = [];
+    const encoder = new Encoder({
+      serverVersion: 176,
+      sendMsg: (...args: unknown[]) => {
+        const flat = args.flat(2);
+        sentFrames.push(flat);
+      },
+      emitError: (message: string) => {
+        throw new Error(message);
+      },
+    } as any);
+
+    const normalized = brokerRefToContract({
+      brokerId: "ibkr",
+      conId: 867474049,
+      symbol: "DAX",
+      localSymbol: "FDXS 20261218 M",
+      secType: "FUT",
+      exchange: "EUREX",
+      currency: "EUR",
+      lastTradeDateOrContractMonth: "20261218 13:00:00 MET",
+      multiplier: "1",
+      tradingClass: "FDXS",
+    });
+
+    encoder.reqHistoricalData(
+      411,
+      normalized,
+      "",
+      "10 Y",
+      BarSizeSetting.WEEKS_ONE,
+      WhatToShow.TRADES,
+      1,
+      1,
+      false,
+    );
+
+    expect(sentFrames).toHaveLength(1);
+    const frame = sentFrames[0]!;
+    expect(frame[0]).toBe(20);
+    expect(frame[1]).toBe(411);
+    expect(frame[2]).toBe(867474049);
+    expect(frame[3]).toBe("DAX");
+    expect(frame[4]).toBe(SecType.FUT);
+    expect(frame[5]).toBe("20261218");
+    expect(frame[9]).toBe("EUREX");
+    expect(frame[12]).toBe("FDXS 20261218 M");
+    expect(frame[13]).toBe("FDXS");
   });
 });

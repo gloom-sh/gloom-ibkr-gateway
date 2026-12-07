@@ -2,6 +2,7 @@ import type { BrokerInstanceConfig } from "gloomberb/types/config";
 import type { TickerRecord } from "gloomberb/types/ticker";
 import type { BrokerOrderRequest } from "gloomberb/types/trading";
 import { isGatewayConfigured, type IbkrConfig } from "gloom-ibkr/config";
+import { normalizeIbkrExpiry } from "../../gateway/routing";
 import { setTradeTicketMessage, type TradeTicketState } from "../../trading/state";
 import { isLimitOrder, isStopOrder } from "../utils";
 
@@ -46,6 +47,9 @@ export function buildTradeOrderRequest({
       ...ticketState.draft.contract,
       brokerId: "ibkr",
       brokerInstanceId: ticketState.draft.contract.brokerInstanceId ?? selectedInstance.id,
+      ...(ticketState.draft.contract.lastTradeDateOrContractMonth !== undefined
+        ? { lastTradeDateOrContractMonth: normalizeIbkrExpiry(ticketState.draft.contract.lastTradeDateOrContractMonth) }
+        : {}),
     },
   };
   if (request.quantity <= 0) {

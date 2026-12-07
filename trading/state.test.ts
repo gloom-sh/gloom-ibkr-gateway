@@ -150,4 +150,38 @@ describe("ibkr trading state", () => {
       currency: "EUR",
     });
   });
+
+  test("strips time/zone suffixes from stored broker contract expiries when building a trade ticket", () => {
+    const fdxsSaved: TickerRecord = {
+      metadata: {
+        ticker: "FDXS 20261218 M",
+        exchange: "EUREX",
+        currency: "EUR",
+        name: "Micro-DAX Futures (Dec 2026)",
+        assetCategory: "FUT",
+        portfolios: [],
+        watchlists: [],
+        positions: [],
+        broker_contracts: [{
+          brokerId: "ibkr",
+          brokerInstanceId: "ibkr-live",
+          conId: 867474049,
+          symbol: "DAX",
+          localSymbol: "FDXS 20261218 M",
+          secType: "FUT",
+          exchange: "EUREX",
+          currency: "EUR",
+          lastTradeDateOrContractMonth: "20261218 13:00:00 MET",
+          multiplier: "1",
+          tradingClass: "FDXS",
+        }],
+        custom: {},
+        tags: [],
+      },
+    };
+
+    expect(normalizeContract(fdxsSaved).lastTradeDateOrContractMonth).toBe("20261218");
+    prefillTradeFromTicker(fdxsSaved, "BUY");
+    expect(getTradeTicketState("FDXS 20261218 M", fdxsSaved).draft.contract.lastTradeDateOrContractMonth).toBe("20261218");
+  });
 });
