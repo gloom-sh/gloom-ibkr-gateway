@@ -1,4 +1,4 @@
-import type { Contract, ContractDetails, IBApiNext } from "@stoqey/ib";
+import { SecType, type Contract, type ContractDescription, type ContractDetails, type IBApiNext } from "@stoqey/ib";
 import type { BrokerContractRef, InstrumentSearchResult } from "gloomberb/types/instrument";
 import {
   brokerRefToContract,
@@ -8,36 +8,478 @@ import {
   contractDescriptionToSearchResult,
   contractDetailsToSearchResult,
   findExactSymbolMatch,
+  FUTURES_TRADING_CLASS_ALIASES,
+  isFuturesLocalSymbol,
+  normalizeIbkrSecType,
+  toRoutableContract,
 } from "./contracts";
-import { IBKR_DATA_TIMEOUT, withTimeout } from "./timeouts";
+import {
+  IBKR_DATA_TIMEOUT,
+  IBKR_SEARCH_EXPANSION_TIMEOUT,
+  withTimeout,
+} from "./timeouts";
+
+const FUTURES_SEARCH_CACHE_TTL_MS = 5 * 60_000;
+const FUTURES_EMPTY_CACHE_TTL_MS = 60_000;
+const MAX_DERIVATIVE_EXPANSIONS = 2;
+const MAX_EXPIRIES_PER_TRADING_CLASS = 3;
+const MAX_EXPIRIES_SINGLE_TRADING_CLASS = 4;
+const MAX_FUTURES_SEARCH_RESULTS = 12;
+
+const FUTURES_QUERY_SUFFIX_RE = /\s+(?:futures?|futs?)$/i;
+const FUTURES_QUERY_PREFIX_RE = /^(?:futures?|futs?)\s+/i;
+const FUTURES_ROOT_TOKEN_RE = /^[A-Z0-9]{2,6}$/;
+const FUTURES_QUALIFIED_ROOT_RE = /^[A-Z0-9]{1,8}$/;
+const FUTURES_TRADING_CLASS_FALLBACK_RE = /^[A-Z0-9]{2,8}$/;
+
+export interface CachedFuturesSearchEntry {
+  expiresAt: number;
+  details: ContractDetails[];
+}
 
 export interface IbkrInstrumentLookupContext {
   api: IBApiNext;
   instanceId?: string;
+  contractDetailsByConId?: Map<number, ContractDetails>;
+  futuresSearchCache?: Map<string, CachedFuturesSearchEntry>;
+  searchExpansionTimeoutMs?: number;
+}
+
+const inFlightConIdLookups = new WeakMap<
+  Map<number, ContractDetails>,
+  Map<number, Promise<ContractDetails>>
+>();
+
+function cacheContractDetails(
+  cache: Map<number, ContractDetails> | undefined,
+  detail: ContractDetails | undefined,
+): void {
+  const conId = detail?.contract?.conId;
+  if (cache && typeof conId === "number" && Number.isFinite(conId) && conId > 0) {
+    cache.set(conId, detail!);
+  }
+}
+
+function getInFlightConIdMap(
+  cache: Map<number, ContractDetails>,
+): Map<number, Promise<ContractDetails>> {
+  let map = inFlightConIdLookups.get(cache);
+  if (!map) {
+    map = new Map();
+    inFlightConIdLookups.set(cache, map);
+  }
+  return map;
+}
+
+function parseSearchQuery(rawQuery: string): { baseQuery: string; futuresRequested: boolean } {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return { baseQuery: "", futuresRequested: false };
+  if (/=F$/i.test(trimmed) && trimmed.length > 2) {
+    return { baseQuery: trimmed.slice(0, -2).trim(), futuresRequested: true };
+  }
+  if (FUTURES_QUERY_SUFFIX_RE.test(trimmed)) {
+    return { baseQuery: trimmed.replace(FUTURES_QUERY_SUFFIX_RE, "").trim(), futuresRequested: true };
+  }
+  if (FUTURES_QUERY_PREFIX_RE.test(trimmed)) {
+    return { baseQuery: trimmed.replace(FUTURES_QUERY_PREFIX_RE, "").trim(), futuresRequested: true };
+  }
+  return { baseQuery: trimmed, futuresRequested: false };
+}
+
+function buildFuturesCacheKey(query: Contract): string {
+  return [
+    (query.symbol ?? "").trim().toUpperCase(),
+    (query.tradingClass ?? "").trim().toUpperCase(),
+    (query.currency ?? "").trim().toUpperCase(),
+    (query.exchange ?? "").trim().toUpperCase(),
+  ].join("|");
+}
+
+function isFutureDetail(detail: ContractDetails): boolean {
+  return normalizeIbkrSecType(detail.contract?.secType) === SecType.FUT;
+}
+
+function buildFutureDetailIdentity(detail: ContractDetails): string {
+  const contract = detail.contract;
+  if (typeof contract.conId === "number" && Number.isFinite(contract.conId) && contract.conId > 0) {
+    return `conid:${contract.conId}`;
+  }
+  return [
+    (contract.localSymbol ?? "").toUpperCase(),
+    (contract.symbol ?? "").toUpperCase(),
+    (contract.tradingClass ?? "").toUpperCase(),
+    contract.lastTradeDateOrContractMonth ?? "",
+    (contract.exchange ?? "").toUpperCase(),
+  ].join("|");
+}
+
+function selectBoundedFuturesDetails(
+  details: ContractDetails[],
+  preferredTradingClass?: string,
+): ContractDetails[] {
+  const deduped = new Map<string, ContractDetails>();
+  for (const detail of details) {
+    if (!isFutureDetail(detail)) continue;
+    deduped.set(buildFutureDetailIdentity(detail), detail);
+  }
+
+  const byClass = new Map<string, ContractDetails[]>();
+  for (const detail of deduped.values()) {
+    const classKey = (detail.contract.tradingClass || detail.contract.symbol || "").trim().toUpperCase();
+    const list = byClass.get(classKey) ?? [];
+    list.push(detail);
+    byClass.set(classKey, list);
+  }
+
+  const preferredKey = preferredTradingClass?.trim().toUpperCase();
+  const sortedClasses = [...byClass.keys()].sort((left, right) => {
+    if (preferredKey) {
+      if (left === preferredKey && right !== preferredKey) return -1;
+      if (right === preferredKey && left !== preferredKey) return 1;
+    }
+    return left.localeCompare(right);
+  });
+
+  const perClassLimit = sortedClasses.length === 1
+    ? MAX_EXPIRIES_SINGLE_TRADING_CLASS
+    : MAX_EXPIRIES_PER_TRADING_CLASS;
+
+  const grouped = sortedClasses.map((classKey) => {
+    const items = byClass.get(classKey)!;
+    items.sort((left, right) => {
+      const leftExpiry = left.contract.lastTradeDateOrContractMonth?.trim() || "99999999";
+      const rightExpiry = right.contract.lastTradeDateOrContractMonth?.trim() || "99999999";
+      if (leftExpiry !== rightExpiry) return leftExpiry.localeCompare(rightExpiry);
+      const leftLocal = left.contract.localSymbol || left.contract.symbol || "";
+      const rightLocal = right.contract.localSymbol || right.contract.symbol || "";
+      return leftLocal.localeCompare(rightLocal);
+    });
+    return items.slice(0, perClassLimit);
+  });
+
+  // Interleave nearest months across trading classes so every class (for
+  // example FDAX, FDXM, FDXS) is visible within the host's top search rows.
+  const bounded: ContractDetails[] = [];
+  for (let round = 0; round < perClassLimit && bounded.length < MAX_FUTURES_SEARCH_RESULTS; round += 1) {
+    for (const items of grouped) {
+      const item = items[round];
+      if (!item) continue;
+      bounded.push(item);
+      if (bounded.length >= MAX_FUTURES_SEARCH_RESULTS) break;
+    }
+  }
+  return bounded;
+}
+
+async function fetchCachedFuturesDetails(
+  context: IbkrInstrumentLookupContext,
+  query: Contract,
+  timeoutMs: number,
+): Promise<ContractDetails[]> {
+  const cache = context.futuresSearchCache;
+  const cacheKey = buildFuturesCacheKey(query);
+  const now = Date.now();
+  const cached = cache?.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.details;
+  }
+
+  if (timeoutMs <= 0 || typeof context.api.getContractDetails !== "function") {
+    return [];
+  }
+
+  try {
+    const details = await withTimeout(
+      context.api.getContractDetails(query),
+      timeoutMs,
+      "getFuturesContractDetails",
+    );
+    const futures = details.filter(isFutureDetail);
+    for (const detail of futures) {
+      cacheContractDetails(context.contractDetailsByConId, detail);
+    }
+    cache?.set(cacheKey, {
+      details: futures,
+      expiresAt: Date.now() + (futures.length > 0 ? FUTURES_SEARCH_CACHE_TTL_MS : FUTURES_EMPTY_CACHE_TTL_MS),
+    });
+    return futures;
+  } catch {
+    return [];
+  }
+}
+
+async function searchDirectFuturesRoot(
+  context: IbkrInstrumentLookupContext,
+  baseQuery: string,
+  futuresRequested: boolean,
+  getRemainingBudget: () => number,
+): Promise<{
+  details: ContractDetails[];
+  satisfiedSymbols: Set<string>;
+  isTradingClassMatch: boolean;
+}> {
+  const satisfiedSymbols = new Set<string>();
+  if (!baseQuery || isFuturesLocalSymbol(baseQuery)) {
+    return { details: [], satisfiedSymbols, isTradingClassMatch: false };
+  }
+
+  const upper = baseQuery.toUpperCase();
+  const alias = FUTURES_TRADING_CLASS_ALIASES[upper];
+  if (alias) {
+    let details = await fetchCachedFuturesDetails(
+      context,
+      {
+        symbol: alias.symbol,
+        secType: SecType.FUT,
+        tradingClass: alias.tradingClass,
+      },
+      getRemainingBudget(),
+    );
+    if (details.length === 0) {
+      details = await fetchCachedFuturesDetails(
+        context,
+        { tradingClass: upper, secType: SecType.FUT },
+        getRemainingBudget(),
+      );
+    }
+    if (details.length === 0) {
+      details = await fetchCachedFuturesDetails(
+        context,
+        { symbol: upper, secType: SecType.FUT },
+        getRemainingBudget(),
+      );
+    }
+    if (details.length > 0) {
+      satisfiedSymbols.add(alias.symbol.toUpperCase());
+      satisfiedSymbols.add(upper);
+    }
+    return { details, satisfiedSymbols, isTradingClassMatch: true };
+  }
+
+  const shouldQueryRoot = futuresRequested
+    ? FUTURES_QUALIFIED_ROOT_RE.test(upper)
+    : FUTURES_ROOT_TOKEN_RE.test(upper);
+  if (!shouldQueryRoot) {
+    return { details: [], satisfiedSymbols, isTradingClassMatch: false };
+  }
+
+  const details = await fetchCachedFuturesDetails(
+    context,
+    { symbol: upper, secType: SecType.FUT },
+    getRemainingBudget(),
+  );
+  if (details.length > 0) {
+    satisfiedSymbols.add(upper);
+  }
+  return { details, satisfiedSymbols, isTradingClassMatch: false };
+}
+
+function collectFutEligibleUnderlyings(
+  descriptions: ContractDescription[],
+  satisfiedSymbols: ReadonlySet<string>,
+  alreadyTriedUnfilteredSymbol?: string,
+): Array<{ symbol: string; currency?: string }> {
+  const seen = new Set<string>();
+  const targets: Array<{ symbol: string; currency?: string }> = [];
+
+  for (const description of descriptions) {
+    const hasFutDerivative = description.derivativeSecTypes?.some(
+      (secType) => normalizeIbkrSecType(secType) === SecType.FUT,
+    );
+    const symbol = description.contract?.symbol?.trim().toUpperCase();
+    if (!hasFutDerivative || !symbol) continue;
+    if (satisfiedSymbols.has(symbol) || seen.has(symbol)) continue;
+
+    const currency = description.contract?.currency?.trim().toUpperCase() || undefined;
+    if (alreadyTriedUnfilteredSymbol && symbol === alreadyTriedUnfilteredSymbol && !currency) {
+      continue;
+    }
+
+    seen.add(symbol);
+    targets.push({
+      symbol,
+      currency: alreadyTriedUnfilteredSymbol === symbol ? currency : undefined,
+    });
+    if (targets.length >= MAX_DERIVATIVE_EXPANSIONS) break;
+  }
+
+  return targets;
+}
+
+export async function getIbkrContractDetailsByConId(
+  context: IbkrInstrumentLookupContext,
+  conId: number,
+): Promise<ContractDetails> {
+  const cache = context.contractDetailsByConId;
+  const cached = cache?.get(conId);
+  if (cached) return cached;
+
+  const inFlightMap = cache ? getInFlightConIdMap(cache) : undefined;
+  const inFlight = inFlightMap?.get(conId);
+  if (inFlight) return inFlight;
+
+  const promise = withTimeout(
+    context.api.getContractDetails({ conId }),
+    IBKR_DATA_TIMEOUT,
+    "getContractDetails",
+  ).then((details) => {
+    if (!details.length) {
+      throw new Error(`Unable to resolve contract ${conId}`);
+    }
+    const detail = details[0]!;
+    cacheContractDetails(cache, detail);
+    if (cache && conId > 0) {
+      cache.set(conId, detail);
+    }
+    return detail;
+  }).finally(() => {
+    inFlightMap?.delete(conId);
+  });
+
+  inFlightMap?.set(conId, promise);
+  return promise;
 }
 
 export async function searchIbkrInstruments(
   context: IbkrInstrumentLookupContext,
   query: string,
 ): Promise<InstrumentSearchResult[]> {
-  const [descriptions, directMatches] = await Promise.all([
-    withTimeout(context.api.getMatchingSymbols(query), IBKR_DATA_TIMEOUT, "getMatchingSymbols").catch(() => []),
-    withTimeout(getIbkrDirectContractMatches(context, query), IBKR_DATA_TIMEOUT, "getDirectContractMatches")
-      .catch(() => [] as InstrumentSearchResult[]),
+  const { baseQuery, futuresRequested } = parseSearchQuery(query);
+  if (!baseQuery) return [];
+
+  const startedAt = Date.now();
+  const expansionBudgetMs = context.searchExpansionTimeoutMs ?? IBKR_SEARCH_EXPANSION_TIMEOUT;
+  const remainingBudget = () => Math.max(0, expansionBudgetMs - (Date.now() - startedAt));
+  const upperBase = baseQuery.toUpperCase();
+
+  const [descriptions, directMatches, directFutures] = await Promise.all([
+    withTimeout(context.api.getMatchingSymbols(baseQuery), IBKR_DATA_TIMEOUT, "getMatchingSymbols")
+      .catch(() => [] as ContractDescription[]),
+    withTimeout(
+      getIbkrDirectContractMatches(context, baseQuery, remainingBudget),
+      Math.max(1, expansionBudgetMs),
+      "getDirectContractMatches",
+    ).catch(() => [] as InstrumentSearchResult[]),
+    searchDirectFuturesRoot(context, baseQuery, futuresRequested, remainingBudget),
   ]);
-  const merged = new Map<string, InstrumentSearchResult>();
 
-  for (const result of descriptions
+  const collectedFutures: ContractDetails[] = [...directFutures.details];
+  const alreadyTriedUnfilteredSymbol = !FUTURES_TRADING_CLASS_ALIASES[upperBase]
+    && !isFuturesLocalSymbol(baseQuery)
+    && (futuresRequested ? FUTURES_QUALIFIED_ROOT_RE.test(upperBase) : FUTURES_ROOT_TOKEN_RE.test(upperBase))
+    ? upperBase
+    : undefined;
+
+  if (collectedFutures.length === 0) {
+    const expansionTargets = collectFutEligibleUnderlyings(
+      descriptions,
+      directFutures.satisfiedSymbols,
+      alreadyTriedUnfilteredSymbol,
+    );
+    if (expansionTargets.length > 0) {
+      const expandedBatches = await Promise.all(
+        expansionTargets.map((target) => fetchCachedFuturesDetails(
+          context,
+          {
+            symbol: target.symbol,
+            secType: SecType.FUT,
+            ...(target.currency ? { currency: target.currency } : {}),
+          },
+          remainingBudget(),
+        )),
+      );
+      for (const batch of expandedBatches) {
+        collectedFutures.push(...batch);
+      }
+    }
+  }
+
+  if (
+    collectedFutures.length === 0
+    && !FUTURES_TRADING_CLASS_ALIASES[upperBase]
+    && !isFuturesLocalSymbol(baseQuery)
+    && FUTURES_TRADING_CLASS_FALLBACK_RE.test(upperBase)
+    && (futuresRequested || descriptions.length === 0 || /^F[A-Z]{2,5}$/.test(upperBase))
+  ) {
+    const fallbackClassMatches = await fetchCachedFuturesDetails(
+      context,
+      { tradingClass: upperBase, secType: SecType.FUT },
+      remainingBudget(),
+    );
+    collectedFutures.push(...fallbackClassMatches);
+  }
+
+  const boundedFutures = selectBoundedFuturesDetails(collectedFutures, upperBase);
+  const futuresResults = boundedFutures.map((detail) => (
+    contractDetailsToSearchResult(detail, baseQuery, context.instanceId)
+  ));
+  const descriptionResults = descriptions
     .map((description) => contractDescriptionToSearchResult(description, context.instanceId))
-    .filter((value): value is InstrumentSearchResult => value != null)) {
-    merged.set(buildInstrumentSearchKey(result), result);
+    .filter((value): value is InstrumentSearchResult => value != null);
+
+  const merged = new Map<string, InstrumentSearchResult>();
+  const addResult = (result: InstrumentSearchResult, preferOverwrite: boolean) => {
+    const key = buildInstrumentSearchKey(result);
+    if (!merged.has(key) || preferOverwrite) {
+      merged.set(key, result);
+    }
+  };
+
+  if (futuresRequested || directFutures.isTradingClassMatch) {
+    for (const result of futuresResults) addResult(result, true);
+    for (const result of directMatches) addResult(result, true);
+    for (const result of descriptionResults) addResult(result, false);
+    return [...merged.values()];
   }
 
-  for (const result of directMatches) {
-    merged.set(buildInstrumentSearchKey(result), result);
-  }
+  const exactDirect = directMatches.filter((result) => findExactSymbolMatch([result], baseQuery) != null);
+  const exactDescriptions = descriptionResults.filter((result) => findExactSymbolMatch([result], baseQuery) != null);
+
+  for (const result of exactDescriptions) addResult(result, false);
+  for (const result of exactDirect) addResult(result, true);
+  for (const result of futuresResults) addResult(result, true);
+  for (const result of directMatches) addResult(result, true);
+  for (const result of descriptionResults) addResult(result, false);
 
   return [...merged.values()];
+}
+
+async function resolveRoutableBrokerRef(
+  context: IbkrInstrumentLookupContext,
+  ref: BrokerContractRef,
+): Promise<Contract> {
+  const contract = brokerRefToContract(ref);
+  if (ref.conId) {
+    if (contract.exchange) {
+      return contract;
+    }
+    const detail = await getIbkrContractDetailsByConId(context, ref.conId);
+    return toRoutableContract(detail.contract, detail.validExchanges);
+  }
+
+  try {
+    const detail = await getIbkrPrimaryContractDetails(
+      context.api,
+      contract,
+      context.contractDetailsByConId,
+    );
+    return toRoutableContract(detail.contract, detail.validExchanges);
+  } catch (error) {
+    const lookupQuery = ref.localSymbol || ref.symbol;
+    if (lookupQuery) {
+      const directMatches = await withTimeout(
+        getIbkrDirectContractMatches(context, lookupQuery),
+        IBKR_DATA_TIMEOUT,
+        "getDirectContractMatches",
+      );
+      const direct = findExactSymbolMatch(directMatches, lookupQuery)
+        ?? (isFuturesLocalSymbol(lookupQuery) && directMatches.length === 1 ? directMatches[0] : undefined);
+      if (direct?.brokerContract) {
+        return resolveRoutableBrokerRef(context, direct.brokerContract);
+      }
+    }
+    throw error;
+  }
 }
 
 export async function resolveIbkrContract(
@@ -47,11 +489,7 @@ export async function resolveIbkrContract(
   instrument: BrokerContractRef | null,
 ): Promise<Contract> {
   if (instrument) {
-    if (instrument.conId) {
-      return brokerRefToContract(instrument);
-    }
-    return getIbkrPrimaryContractDetails(context.api, brokerRefToContract(instrument))
-      .then((detail) => detail.contract);
+    return resolveRoutableBrokerRef(context, instrument);
   }
 
   const directMatches = await withTimeout(
@@ -59,9 +497,10 @@ export async function resolveIbkrContract(
     IBKR_DATA_TIMEOUT,
     "getDirectContractMatches",
   );
-  const direct = findExactSymbolMatch(directMatches, ticker);
+  const direct = findExactSymbolMatch(directMatches, ticker)
+    ?? (isFuturesLocalSymbol(ticker) && directMatches.length === 1 ? directMatches[0] : undefined);
   if (direct?.brokerContract) {
-    return brokerRefToContract(direct.brokerContract);
+    return resolveRoutableBrokerRef(context, direct.brokerContract);
   }
 
   const symbolResults = (await withTimeout(context.api.getMatchingSymbols(ticker), IBKR_DATA_TIMEOUT, "getMatchingSymbols"))
@@ -69,47 +508,87 @@ export async function resolveIbkrContract(
     .filter((value): value is InstrumentSearchResult => value != null);
   const matched = findExactSymbolMatch(symbolResults, ticker);
   if (matched?.brokerContract) {
-    return brokerRefToContract(matched.brokerContract);
+    return resolveRoutableBrokerRef(context, matched.brokerContract);
   }
 
   const fallbackContract = buildFallbackStockContract(ticker, exchange);
-  const details = await getIbkrPrimaryContractDetails(context.api, fallbackContract);
-  return details.contract;
+  const details = await getIbkrPrimaryContractDetails(
+    context.api,
+    fallbackContract,
+    context.contractDetailsByConId,
+  );
+  return toRoutableContract(details.contract, details.validExchanges);
 }
 
 export async function getIbkrPrimaryContractDetails(
   api: IBApiNext,
   contract: Contract,
+  contractDetailsByConId?: Map<number, ContractDetails>,
 ): Promise<ContractDetails> {
-  const details = await withTimeout(api.getContractDetails(contract), IBKR_DATA_TIMEOUT, "getContractDetails");
-  if (!details.length) {
-    throw new Error(`Unable to resolve contract ${contract.symbol || contract.localSymbol || contract.conId}`);
+  const conId = contract.conId;
+  const hasConId = typeof conId === "number" && Number.isFinite(conId) && conId > 0;
+  if (hasConId && contractDetailsByConId) {
+    const cached = contractDetailsByConId.get(conId);
+    if (cached) return cached;
+    const inFlight = getInFlightConIdMap(contractDetailsByConId).get(conId);
+    if (inFlight) return inFlight;
   }
-  return details[0]!;
+
+  const inFlightMap = hasConId && contractDetailsByConId ? getInFlightConIdMap(contractDetailsByConId) : undefined;
+  const promise = withTimeout(api.getContractDetails(contract), IBKR_DATA_TIMEOUT, "getContractDetails")
+    .then((details) => {
+      if (!details.length) {
+        throw new Error(`Unable to resolve contract ${contract.symbol || contract.localSymbol || contract.conId}`);
+      }
+      const detail = details[0]!;
+      cacheContractDetails(contractDetailsByConId, detail);
+      if (hasConId && contractDetailsByConId) {
+        contractDetailsByConId.set(conId, detail);
+      }
+      return detail;
+    })
+    .finally(() => {
+      if (hasConId) inFlightMap?.delete(conId);
+    });
+
+  if (hasConId) {
+    inFlightMap?.set(conId, promise);
+  }
+  return promise;
 }
 
 async function getIbkrDirectContractMatches(
   context: IbkrInstrumentLookupContext,
   query: string,
+  getRemainingBudget?: () => number,
 ): Promise<InstrumentSearchResult[]> {
   const trimmed = query.trim();
-  if (!trimmed) return [];
+  if (!trimmed || typeof context.api.getContractDetails !== "function") return [];
 
   const seen = new Set<string>();
   const results: InstrumentSearchResult[] = [];
 
   for (const candidate of buildDirectContractCandidates(trimmed)) {
+    const timeoutMs = getRemainingBudget ? getRemainingBudget() : IBKR_DATA_TIMEOUT;
+    if (timeoutMs <= 0) break;
     try {
-      const details = await withTimeout(context.api.getContractDetails(candidate), IBKR_DATA_TIMEOUT, "getDirectContractDetails");
+      const details = await withTimeout(
+        context.api.getContractDetails(candidate),
+        timeoutMs,
+        "getDirectContractDetails",
+      );
+      if (details.length === 0) continue;
       for (const detail of details) {
+        cacheContractDetails(context.contractDetailsByConId, detail);
         const result = contractDetailsToSearchResult(detail, trimmed, context.instanceId);
         const key = buildInstrumentSearchKey(result);
         if (seen.has(key)) continue;
         seen.add(key);
         results.push(result);
       }
+      if (results.length > 0) break;
     } catch {
-      // Ignore exact-match lookup failures and fall back to symbol search.
+      // Ignore exact-match lookup failures and try the next candidate.
     }
   }
 

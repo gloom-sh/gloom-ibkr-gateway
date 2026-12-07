@@ -1,4 +1,5 @@
 import {
+  SecType,
   WhatToShow,
   type Contract,
   type ContractDetails,
@@ -15,8 +16,15 @@ import {
   IBKR_GENERIC_BAR_SIZE_MAP,
   IBKR_HISTORY_PARAMS,
 } from "./history";
+import { normalizeIbkrSecType } from "./contracts";
 import { IBKR_DATA_TIMEOUT, withTimeout } from "./timeouts";
 import { getIbkrPriceDivisor } from "./price-normalization";
+
+function historicalWhatToShow(contract: Contract): WhatToShow {
+  return normalizeIbkrSecType(contract.secType) === SecType.CASH
+    ? WhatToShow.MIDPOINT
+    : WhatToShow.TRADES;
+}
 
 export interface IbkrHistoryRequestContext {
   api: IBApiNext;
@@ -66,7 +74,7 @@ export async function loadIbkrPriceHistory(
       "",
       params.duration,
       params.size,
-      WhatToShow.TRADES,
+      historicalWhatToShow(contract),
       1,
       1,
     ), IBKR_DATA_TIMEOUT, "getHistoricalData"),
@@ -104,7 +112,7 @@ export async function loadIbkrPriceHistoryForResolution(
       "",
       params.duration,
       ibkrBarSize,
-      WhatToShow.TRADES,
+      historicalWhatToShow(contract),
       1,
       1,
     ), IBKR_DATA_TIMEOUT, "getHistoricalData"),
@@ -146,7 +154,7 @@ export async function loadIbkrDetailedPriceHistory(
       endDateTime,
       durationStr,
       ibkrBarSize,
-      WhatToShow.TRADES,
+      historicalWhatToShow(contract),
       1,
       1,
     ), IBKR_DATA_TIMEOUT, "getDetailedHistoricalData"),

@@ -2,13 +2,25 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { BarSizeSetting, ConnectionState, SecType, type ContractDetails } from "@stoqey/ib";
+import {
+  BarSizeSetting,
+  ConnectionState,
+  EventName,
+  IBApiTickType,
+  SecType,
+  WhatToShow,
+  type Contract,
+  type ContractDetails,
+} from "@stoqey/ib";
 import { Subject, of } from "rxjs";
 import {
   setBrokerRemoteClient,
   type BrokerRemoteClient,
 } from "gloomberb/broker";
 import type { BrokerConnectionStatus } from "gloomberb/types/broker";
+import type { BrokerContractRef } from "gloomberb/types/instrument";
+import { brokerRefToContract } from "../contracts";
+import { searchIbkrInstruments } from "../instrument-lookup";
 import {
   ibkrGatewayManager,
   setNativeIbkrGatewayModuleLoader,
@@ -705,5 +717,803 @@ describe("IbkrGatewayService", () => {
 
     expect(disconnectCount).toBe(2);
     expect((manager as any).services.size).toBe(0);
+  });
+});
+
+function makeFutureDetails({
+  conId,
+  symbol,
+  localSymbol,
+  tradingClass,
+  exchange,
+  currency,
+  expiry,
+  multiplier,
+  longName,
+  validExchanges = exchange,
+}: {
+  conId: number;
+  symbol: string;
+  localSymbol: string;
+  tradingClass: string;
+  exchange: string;
+  currency: string;
+  expiry: string;
+  multiplier: number;
+  longName: string;
+  validExchanges?: string;
+}): ContractDetails {
+  return {
+    contract: {
+      conId,
+      symbol,
+      localSymbol,
+      secType: SecType.FUT,
+      exchange,
+      currency,
+      lastTradeDateOrContractMonth: expiry,
+      multiplier,
+      tradingClass,
+    },
+    longName,
+    marketName: tradingClass,
+    validExchanges,
+  } as ContractDetails;
+}
+
+function createFakeRawApi() {
+  const listeners = new Map<string, Set<(...args: any[]) => void>>();
+  const placedOrders: Array<{ orderId: number; contract: Contract; order: any }> = [];
+  const tickByTickRequests: Array<{ reqId: number; contract: Contract; tickType: string }> = [];
+
+  return {
+    placedOrders,
+    tickByTickRequests,
+    on(event: string, listener: (...args: any[]) => void) {
+      const set = listeners.get(event) ?? new Set();
+      set.add(listener);
+      listeners.set(event, set);
+    },
+    off(event: string, listener: (...args: any[]) => void) {
+      listeners.get(event)?.delete(listener);
+    },
+    emit(event: string, ...args: any[]) {
+      for (const listener of listeners.get(event) ?? []) {
+        listener(...args);
+      }
+    },
+    placeOrder(orderId: number, contract: Contract, order: any) {
+      placedOrders.push({ orderId, contract, order });
+      if (contract.secType === SecType.FUT && (!contract.exchange || contract.exchange === "SMART")) {
+        queueMicrotask(() => {
+          this.emit(EventName.error, new Error("No security definition has been found for the request"), 200, orderId);
+        });
+        return;
+      }
+      queueMicrotask(() => {
+        if (order.whatIf) {
+          this.emit(EventName.openOrder, orderId, contract, order, {
+            initMarginBefore: "10000",
+            initMarginAfter: "12500",
+            maintMarginBefore: "8000",
+            maintMarginAfter: "10000",
+            equityWithLoanBefore: "50000",
+            equityWithLoanAfter: "50000",
+            commission: 1.25,
+            commissionCurrency: contract.currency || "EUR",
+          });
+        } else {
+          this.emit(EventName.orderStatus, orderId, "Submitted");
+        }
+      });
+    },
+    reqTickByTickData(reqId: number, contract: Contract, tickType: string) {
+      tickByTickRequests.push({ reqId, contract, tickType });
+    },
+    cancelTickByTickData() {},
+  };
+}
+
+describe("IBKR futures routing, lookup, and search", () => {
+  const gatewayConfig = { host: "127.0.0.1", port: 4001, clientId: 1, marketDataType: "auto" as const };
+  const fdxsDec2026 = makeFutureDetails({
+    conId: 794181939,
+    symbol: "DAX",
+    localSymbol: "FDXS 20261218 M",
+    tradingClass: "FDXS",
+    exchange: "EUREX",
+    currency: "EUR",
+    expiry: "20261218",
+    multiplier: 1,
+    longName: "Micro-DAX Futures",
+  });
+  const esDec2026 = makeFutureDetails({
+    conId: 495512572,
+    symbol: "ES",
+    localSymbol: "ESZ6",
+    tradingClass: "ES",
+    exchange: "CME",
+    currency: "USD",
+    expiry: "20261218",
+    multiplier: 50,
+    longName: "E-mini S&P 500",
+    validExchanges: "CME,QBALGO",
+  });
+
+  test("brokerRefToContract keeps SMART for stocks, ETFs, and US options, and uses native venues for non-SMART types", () => {
+    expect(brokerRefToContract({
+      brokerId: "ibkr",
+      conId: 265598,
+      symbol: "AAPL",
+      secType: "STK",
+      exchange: "NASDAQ",
+      primaryExchange: "NASDAQ",
+      currency: "USD",
+    })).toMatchObject({
+      conId: 265598,
+      secType: SecType.STK,
+      exchange: "SMART",
+      primaryExch: "NASDAQ",
+      currency: "USD",
+    });
+
+    expect(brokerRefToContract({
+      brokerId: "ibkr",
+      symbol: "VOO",
+      secType: "ETF",
+      exchange: "ARCA",
+      currency: "USD",
+    })).toMatchObject({
+      secType: SecType.STK,
+      exchange: "SMART",
+      primaryExch: "ARCA",
+      currency: "USD",
+    });
+
+    expect(brokerRefToContract({
+      brokerId: "ibkr",
+      symbol: "SPY",
+      secType: "OPT",
+      currency: "USD",
+    })).toMatchObject({
+      secType: SecType.OPT,
+      exchange: "SMART",
+      currency: "USD",
+    });
+
+    expect(brokerRefToContract({
+      brokerId: "ibkr",
+      symbol: "DAX",
+      secType: "OPT",
+      exchange: "EUREX",
+      currency: "EUR",
+    })).toMatchObject({
+      secType: SecType.OPT,
+      exchange: "EUREX",
+      primaryExch: undefined,
+      currency: "EUR",
+    });
+
+    for (const [secType, exchange, currency] of [
+      ["FUT", "EUREX", "EUR"],
+      ["FOP", "CME", "USD"],
+      ["IND", "EUREX", "EUR"],
+      ["CASH", "IDEALPRO", "USD"],
+      ["CRYPTO", "PAXOS", "USD"],
+      ["CONTFUT", "CME", "USD"],
+    ] as const) {
+      expect(brokerRefToContract({
+        brokerId: "ibkr",
+        symbol: "TEST",
+        secType,
+        exchange,
+        currency,
+      })).toMatchObject({
+        secType,
+        exchange,
+        primaryExch: undefined,
+        currency,
+      });
+    }
+
+    // Stale SMART or empty exchange on a FUT ref is cleared so conId resolution fills in the native exchange.
+    expect(brokerRefToContract({
+      brokerId: "ibkr",
+      conId: 794181939,
+      symbol: "DAX",
+      localSymbol: "FDXS 20261218 M",
+      secType: "FUT",
+      exchange: "SMART",
+      currency: "EUR",
+    })).toMatchObject({
+      conId: 794181939,
+      secType: SecType.FUT,
+      exchange: undefined,
+      primaryExch: undefined,
+      currency: "EUR",
+    });
+  });
+
+  test("resolves an FDXS position contract with empty exchange to EUREX across quote, history, stream, financials, and orders with per-conId caching", async () => {
+    const service = new IbkrGatewayService("ibkr-fut");
+    const rawApi = createFakeRawApi();
+    const calls = {
+      contractDetails: [] as Contract[],
+      marketDataSnapshot: [] as Contract[],
+      marketDataStream: [] as Contract[],
+      tickByTickLast: [] as Contract[],
+      historicalData: [] as Array<{ contract: Contract; whatToShow: WhatToShow }>,
+      fundamentalData: [] as Contract[],
+    };
+    let nextOrderId = 41;
+
+    (service as any).connect = async () => {};
+    (service as any).api = {
+      isConnected: true,
+      api: rawApi,
+      nextReqId: 9001,
+      setMarketDataType() {},
+      getContractDetails: async (contract: Contract) => {
+        calls.contractDetails.push(contract);
+        if (contract.conId === fdxsDec2026.contract.conId) {
+          return [fdxsDec2026];
+        }
+        return [];
+      },
+      getMarketDataSnapshot: async (contract: Contract) => {
+        calls.marketDataSnapshot.push(contract);
+        if (contract.exchange !== "EUREX") {
+          throw new Error("No security definition has been found for the request");
+        }
+        return new Map([
+          [IBApiTickType.LAST, { value: -1, ingressTm: 1_700_000_000_000 }],
+          [IBApiTickType.DELAYED_LAST, { value: 23510.5, ingressTm: 1_700_000_000_000 }],
+          [IBApiTickType.DELAYED_CLOSE, { value: 23400, ingressTm: 1_700_000_000_000 }],
+          [IBApiTickType.DELAYED_BID, { value: 23510, ingressTm: 1_700_000_000_000 }],
+          [IBApiTickType.DELAYED_ASK, { value: 23511, ingressTm: 1_700_000_000_000 }],
+        ]);
+      },
+      getMarketData: (contract: Contract) => {
+        calls.marketDataStream.push(contract);
+        return of({
+          all: new Map([
+            [IBApiTickType.DELAYED_LAST, { value: 23515, ingressTm: 1_700_000_005_000 }],
+            [IBApiTickType.DELAYED_CLOSE, { value: 23400, ingressTm: 1_700_000_005_000 }],
+          ]),
+        });
+      },
+      getTickByTickAllLastDataUpdates: (contract: Contract) => {
+        calls.tickByTickLast.push(contract);
+        return new Subject();
+      },
+      getHistoricalData: async (
+        contract: Contract,
+        _end: string,
+        _duration: string,
+        _barSize: BarSizeSetting,
+        whatToShow: WhatToShow,
+      ) => {
+        calls.historicalData.push({ contract, whatToShow });
+        if (contract.exchange !== "EUREX") {
+          throw new Error("No security definition has been found for the request");
+        }
+        return [
+          { time: "20261201", open: 23300, high: 23450, low: 23250, close: 23400, volume: 850 },
+          { time: "20261202", open: 23400, high: 23540, low: 23380, close: 23510.5, volume: 910 },
+        ];
+      },
+      getFundamentalData: async (contract: Contract) => {
+        calls.fundamentalData.push(contract);
+        throw new Error("Fundamentals not available");
+      },
+      getNextValidOrderId: async () => nextOrderId++,
+      getAllOpenOrders: async () => [],
+    };
+
+    const fdxsPositionRef: BrokerContractRef = {
+      brokerId: "ibkr",
+      brokerInstanceId: "ibkr-fut",
+      conId: 794181939,
+      symbol: "DAX",
+      localSymbol: "FDXS 20261218 M",
+      secType: "FUT",
+      exchange: "",
+      currency: "EUR",
+      lastTradeDateOrContractMonth: "20261218",
+      multiplier: "1",
+      tradingClass: "FDXS",
+    };
+
+    const quote = await service.getQuote("FDXS 20261218 M", gatewayConfig, "", fdxsPositionRef);
+    const history = await service.getPriceHistory("FDXS 20261218 M", gatewayConfig, "", "1Y", fdxsPositionRef);
+    const financials = await service.getTickerFinancials("FDXS 20261218 M", gatewayConfig, "", fdxsPositionRef);
+
+    const streamedQuotes: any[] = [];
+    const unsubscribe = service.subscribeQuotes(
+      gatewayConfig,
+      [{ symbol: "FDXS 20261218 M", exchange: "", context: { instrument: fdxsPositionRef } }],
+      (_target, streamed) => streamedQuotes.push(streamed),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    unsubscribe();
+
+    const preview = await service.previewOrder(gatewayConfig, {
+      accountId: "DU12345",
+      action: "BUY",
+      orderType: "LMT",
+      quantity: 1,
+      limitPrice: 23500,
+      tif: "DAY",
+      contract: fdxsPositionRef,
+    });
+    const order = await service.placeOrder(gatewayConfig, {
+      accountId: "DU12345",
+      action: "BUY",
+      orderType: "LMT",
+      quantity: 1,
+      limitPrice: 23500,
+      tif: "DAY",
+      contract: fdxsPositionRef,
+    });
+
+    expect(calls.contractDetails).toEqual([{ conId: 794181939 }]);
+    expect(calls.fundamentalData).toHaveLength(0);
+    expect(calls.marketDataSnapshot.every((c) => c.exchange === "EUREX")).toBe(true);
+    expect(calls.marketDataStream.every((c) => c.exchange === "EUREX")).toBe(true);
+    expect(calls.tickByTickLast.every((c) => c.exchange === "EUREX")).toBe(true);
+    expect(rawApi.tickByTickRequests.every((r) => r.contract.exchange === "EUREX")).toBe(true);
+    expect(calls.historicalData.every((r) => r.contract.exchange === "EUREX" && r.whatToShow === WhatToShow.TRADES)).toBe(true);
+    expect(rawApi.placedOrders).toHaveLength(2);
+    expect(rawApi.placedOrders.every((r) => r.contract.exchange === "EUREX")).toBe(true);
+
+    expect(quote).toMatchObject({
+      symbol: "FDXS 20261218 M",
+      price: 23510.5,
+      currency: "EUR",
+      instrumentType: "FUTURE",
+      exchangeName: "EUREX",
+      listingExchangeName: "EUREX",
+      routingExchangeName: "EUREX",
+      name: "Micro-DAX Futures (Dec 2026)",
+      dataSource: "delayed",
+    });
+    expect(history).toHaveLength(2);
+    expect(financials.quote?.price).toBe(23510.5);
+    expect(financials.priceHistory).toHaveLength(2);
+    expect(streamedQuotes.length).toBeGreaterThan(0);
+    expect(streamedQuotes[streamedQuotes.length - 1]?.price).toBe(23515);
+    expect(preview.commission).toBe(1.25);
+    expect(order.orderId).toBe(42);
+  });
+
+  test("enriches reqPositions futures with empty exchange from reqContractDetails by conId", async () => {
+    const service = new IbkrGatewayService("ibkr-pos");
+    let detailLookups = 0;
+    (service as any).connect = async () => {};
+    (service as any).api = {
+      getPositions: () => of({
+        all: new Map([
+          ["DU12345", [{
+            contract: {
+              conId: 794181939,
+              symbol: "DAX",
+              localSymbol: "FDXS 20261218 M",
+              secType: SecType.FUT,
+              exchange: "",
+              primaryExch: "",
+              currency: "EUR",
+              lastTradeDateOrContractMonth: "20261218",
+              multiplier: 1,
+              tradingClass: "FDXS",
+            },
+            pos: 2,
+            avgCost: 23420,
+          }]],
+        ]),
+      }),
+      getAccountUpdates: () => of({ all: { portfolio: new Map() } }),
+      getContractDetails: async (contract: Contract) => {
+        detailLookups += 1;
+        return contract.conId === 794181939 ? [fdxsDec2026] : [];
+      },
+    };
+
+    const positions = await service.getPositions(gatewayConfig);
+
+    expect(detailLookups).toBe(1);
+    expect(positions).toHaveLength(1);
+    expect(positions[0]).toMatchObject({
+      ticker: "FDXS 20261218 M",
+      exchange: "EUREX",
+      currency: "EUR",
+      assetCategory: "FUT",
+      name: "Micro-DAX Futures (Dec 2026)",
+      brokerContract: {
+        conId: 794181939,
+        symbol: "DAX",
+        localSymbol: "FDXS 20261218 M",
+        secType: "FUT",
+        exchange: "EUREX",
+        currency: "EUR",
+        tradingClass: "FDXS",
+      },
+    });
+  });
+
+  test("routes stocks via SMART with primaryExch and FX history via MIDPOINT on IDEALPRO", async () => {
+    const service = new IbkrGatewayService("ibkr-stk");
+    const stockSnapshotContracts: Contract[] = [];
+    const historyCalls: Array<{ contract: Contract; whatToShow: WhatToShow }> = [];
+    const fundamentalContracts: Contract[] = [];
+
+    const aaplDetails = {
+      contract: {
+        conId: 265598,
+        symbol: "AAPL",
+        localSymbol: "AAPL",
+        secType: SecType.STK,
+        exchange: "SMART",
+        primaryExch: "NASDAQ",
+        currency: "USD",
+      },
+      longName: "Apple Inc.",
+      validExchanges: "SMART,NASDAQ,NYSE",
+    } as ContractDetails;
+    const eurUsdDetails = {
+      contract: {
+        conId: 12087792,
+        symbol: "EUR",
+        localSymbol: "EUR.USD",
+        secType: SecType.CASH,
+        exchange: "IDEALPRO",
+        currency: "USD",
+      },
+      longName: "Euro / US Dollar",
+      validExchanges: "IDEALPRO",
+    } as ContractDetails;
+
+    (service as any).connect = async () => {};
+    (service as any).api = {
+      isConnected: true,
+      setMarketDataType() {},
+      getContractDetails: async (contract: Contract) => {
+        if (contract.conId === 265598) return [aaplDetails];
+        if (contract.conId === 12087792) return [eurUsdDetails];
+        return [];
+      },
+      getMarketDataSnapshot: async (contract: Contract) => {
+        stockSnapshotContracts.push(contract);
+        return new Map([
+          [IBApiTickType.LAST, { value: 250, ingressTm: 1_700_000_000_000 }],
+          [IBApiTickType.CLOSE, { value: 248, ingressTm: 1_700_000_000_000 }],
+        ]);
+      },
+      getHistoricalData: async (
+        contract: Contract,
+        _end: string,
+        _duration: string,
+        _barSize: BarSizeSetting,
+        whatToShow: WhatToShow,
+      ) => {
+        historyCalls.push({ contract, whatToShow });
+        return [{ time: "20261202", open: 1, high: 2, low: 1, close: 1.08, volume: 0 }];
+      },
+      getFundamentalData: async (contract: Contract) => {
+        fundamentalContracts.push(contract);
+        return null;
+      },
+    };
+
+    const stockRef: BrokerContractRef = {
+      brokerId: "ibkr",
+      conId: 265598,
+      symbol: "AAPL",
+      secType: "STK",
+      exchange: "NASDAQ",
+      primaryExchange: "NASDAQ",
+      currency: "USD",
+    };
+    const fxRef: BrokerContractRef = {
+      brokerId: "ibkr",
+      conId: 12087792,
+      symbol: "EUR",
+      localSymbol: "EUR.USD",
+      secType: "CASH",
+      exchange: "IDEALPRO",
+      currency: "USD",
+    };
+
+    const financials = await service.getTickerFinancials("AAPL", gatewayConfig, "NASDAQ", stockRef);
+    await service.getPriceHistory("EUR.USD", gatewayConfig, "IDEALPRO", "1M", fxRef);
+
+    expect(stockSnapshotContracts[0]).toMatchObject({
+      conId: 265598,
+      secType: SecType.STK,
+      exchange: "SMART",
+      primaryExch: "NASDAQ",
+    });
+    expect(fundamentalContracts).toHaveLength(2);
+    expect(financials.quote).toMatchObject({
+      exchangeName: "NASDAQ",
+      routingExchangeName: "SMART",
+      instrumentType: "EQUITY",
+    });
+    expect(historyCalls).toEqual([
+      expect.objectContaining({
+        contract: expect.objectContaining({ symbol: "AAPL", exchange: "SMART", primaryExch: "NASDAQ" }),
+        whatToShow: WhatToShow.TRADES,
+      }),
+      expect.objectContaining({
+        contract: expect.objectContaining({ symbol: "EUR", exchange: "IDEALPRO", secType: SecType.CASH }),
+        whatToShow: WhatToShow.MIDPOINT,
+      }),
+    ]);
+  });
+
+  test("searches DAX, DAX futures, FDXS, ES, MES, and description-expanded futures with bounded readable rows and caching", async () => {
+    const expiries = ["20260619", "20260918", "20261218", "20270319", "20270618"];
+    const daxFutures: ContractDetails[] = [
+      ...expiries.map((expiry, index) => makeFutureDetails({
+        conId: 794100 + index,
+        symbol: "DAX",
+        localSymbol: `FDAX ${expiry} M`,
+        tradingClass: "FDAX",
+        exchange: "EUREX",
+        currency: "EUR",
+        expiry,
+        multiplier: 25,
+        longName: "DAX Futures",
+      })),
+      ...expiries.map((expiry, index) => makeFutureDetails({
+        conId: 794200 + index,
+        symbol: "DAX",
+        localSymbol: `FDXM ${expiry} M`,
+        tradingClass: "FDXM",
+        exchange: "EUREX",
+        currency: "EUR",
+        expiry,
+        multiplier: 5,
+        longName: "Mini-DAX Futures",
+      })),
+      ...expiries.map((expiry, index) => makeFutureDetails({
+        conId: 794300 + index,
+        symbol: "DAX",
+        localSymbol: `FDXS ${expiry} M`,
+        tradingClass: "FDXS",
+        exchange: "EUREX",
+        currency: "EUR",
+        expiry,
+        multiplier: 1,
+        longName: "Micro-DAX Futures",
+      })),
+    ];
+    const esFutures = [
+      ["ESM6", "20260619"],
+      ["ESU6", "20260918"],
+      ["ESZ6", "20261218"],
+      ["ESH7", "20270319"],
+      ["ESM7", "20270618"],
+    ].map(([localSymbol, expiry], index) => makeFutureDetails({
+      conId: 495500 + index,
+      symbol: "ES",
+      localSymbol: localSymbol!,
+      tradingClass: "ES",
+      exchange: "CME",
+      currency: "USD",
+      expiry: expiry!,
+      multiplier: 50,
+      longName: "E-mini S&P 500",
+      validExchanges: "CME,QBALGO",
+    }));
+    const mesFutures = [
+      ["MESM6", "20260619"],
+      ["MESU6", "20260918"],
+      ["MESZ6", "20261218"],
+    ].map(([localSymbol, expiry], index) => makeFutureDetails({
+      conId: 496500 + index,
+      symbol: "MES",
+      localSymbol: localSymbol!,
+      tradingClass: "MES",
+      exchange: "CME",
+      currency: "USD",
+      expiry: expiry!,
+      multiplier: 5,
+      longName: "Micro E-mini S&P 500",
+    }));
+    const estxFutures = [
+      makeFutureDetails({
+        conId: 610001,
+        symbol: "ESTX50",
+        localSymbol: "FESX 20260619 M",
+        tradingClass: "FESX",
+        exchange: "EUREX",
+        currency: "EUR",
+        expiry: "20260619",
+        multiplier: 10,
+        longName: "EURO STOXX 50 Futures",
+      }),
+    ];
+
+    const detailCalls: Contract[] = [];
+    const service = new IbkrGatewayService("ibkr-search");
+    (service as any).connect = async () => {};
+    (service as any).api = {
+      isConnected: true,
+      getMatchingSymbols: async (pattern: string) => {
+        const upper = pattern.trim().toUpperCase();
+        if (upper === "DAX") {
+          return [
+            {
+              contract: { conId: 1001, symbol: "DAX", secType: SecType.IND, primaryExch: "EUREX", currency: "EUR" },
+              derivativeSecTypes: [SecType.FUT, SecType.OPT],
+            },
+            {
+              contract: { conId: 1002, symbol: "DAX", secType: SecType.STK, primaryExch: "NASDAQ", currency: "USD", description: "Global X DAX Germany ETF" },
+              derivativeSecTypes: [SecType.OPT],
+            },
+          ];
+        }
+        if (upper === "ES") {
+          return [
+            {
+              contract: { conId: 2001, symbol: "ES", secType: SecType.STK, primaryExch: "NYSE", currency: "USD", description: "Eversource Energy" },
+              derivativeSecTypes: [SecType.OPT],
+            },
+            ...Array.from({ length: 12 }, (_, idx) => ({
+              contract: { conId: 2100 + idx, symbol: `ES${idx}X`, secType: SecType.STK, primaryExch: "NYSE", currency: "USD" },
+              derivativeSecTypes: [],
+            })),
+          ];
+        }
+        if (upper === "EURO STOXX") {
+          return [
+            {
+              contract: { conId: 3001, symbol: "ESTX50", secType: SecType.IND, primaryExch: "EUREX", currency: "EUR" },
+              derivativeSecTypes: [SecType.FUT, SecType.OPT],
+            },
+          ];
+        }
+        return [];
+      },
+      getContractDetails: async (contract: Contract) => {
+        detailCalls.push(contract);
+        if (contract.secType === SecType.FUT && contract.symbol === "DAX") {
+          return contract.tradingClass
+            ? daxFutures.filter((detail) => detail.contract.tradingClass === contract.tradingClass)
+            : daxFutures;
+        }
+        if (contract.secType === SecType.FUT && contract.symbol === "ES") return esFutures;
+        if (contract.secType === SecType.FUT && contract.symbol === "MES") return mesFutures;
+        if (contract.secType === SecType.FUT && contract.symbol === "ESTX50") return estxFutures;
+        return [];
+      },
+    };
+
+    const daxResults = await service.searchInstruments("DAX", gatewayConfig);
+    const daxFutRows = daxResults.filter((row) => row.type === "FUT");
+    expect(daxFutRows).toHaveLength(9);
+    // Front months across FDAX, FDXM, and FDXS are interleaved first.
+    expect(daxFutRows.slice(0, 3).map((row) => row.symbol)).toEqual([
+      "FDAX 20260619 M",
+      "FDXM 20260619 M",
+      "FDXS 20260619 M",
+    ]);
+    expect(daxFutRows[2]).toMatchObject({
+      symbol: "FDXS 20260619 M",
+      name: "Micro-DAX Futures (Jun 2026)",
+      exchange: "EUREX",
+      type: "FUT",
+      currency: "EUR",
+      searchAliases: ["DAX", "FDXS"],
+      brokerContract: {
+        brokerId: "ibkr",
+        conId: 794300,
+        symbol: "DAX",
+        localSymbol: "FDXS 20260619 M",
+        secType: "FUT",
+        exchange: "EUREX",
+        tradingClass: "FDXS",
+      },
+    });
+
+    // Cached repeat search for "DAX futures" puts futures rows first without re-querying IBKR for DAX FUT.
+    const daxCallsBefore = detailCalls.filter((c) => c.symbol === "DAX" && c.secType === SecType.FUT).length;
+    const daxFuturesQueryResults = await service.searchInstruments("DAX futures", gatewayConfig);
+    const daxCallsAfter = detailCalls.filter((c) => c.symbol === "DAX" && c.secType === SecType.FUT).length;
+    expect(daxFuturesQueryResults[0]?.type).toBe("FUT");
+    expect(daxCallsAfter).toBe(daxCallsBefore);
+
+    const fdxsResults = await service.searchInstruments("FDXS", gatewayConfig);
+    expect(fdxsResults).toHaveLength(4);
+    expect(fdxsResults.map((row) => row.symbol)).toEqual([
+      "FDXS 20260619 M",
+      "FDXS 20260918 M",
+      "FDXS 20261218 M",
+      "FDXS 20270319 M",
+    ]);
+    expect(fdxsResults[2]?.name).toBe("Micro-DAX Futures (Dec 2026)");
+    expect(fdxsResults.every((row) => row.brokerContract?.exchange === "EUREX")).toBe(true);
+
+    const esResults = await service.searchInstruments("ES", gatewayConfig);
+    // ES futures appear right after the exact ES stock, before the 12 unrelated ES* stocks.
+    const esFutIndices = esResults
+      .map((row, idx) => (row.type === "FUT" ? idx : -1))
+      .filter((idx) => idx >= 0);
+    expect(esFutIndices).toEqual([1, 2, 3, 4]);
+    expect(esResults[1]).toMatchObject({
+      symbol: "ESM6",
+      name: "E-mini S&P 500 (Jun 2026)",
+      exchange: "CME",
+      type: "FUT",
+      searchAliases: ["ES"],
+      brokerContract: { exchange: "CME", secType: "FUT", symbol: "ES", localSymbol: "ESM6" },
+    });
+
+    const mesResults = await service.searchInstruments("MES", gatewayConfig);
+    expect(mesResults.map((row) => row.symbol)).toEqual(["MESM6", "MESU6", "MESZ6"]);
+    expect(mesResults.every((row) => row.exchange === "CME" && row.type === "FUT")).toBe(true);
+
+    const euroStoxxResults = await service.searchInstruments("Euro Stoxx", gatewayConfig);
+    expect(euroStoxxResults.some((row) => row.symbol === "FESX 20260619 M" && row.type === "FUT")).toBe(true);
+
+    // Slow futures expansion respects the interactive timeout budget instead of stalling search.
+    const slowResults = await searchIbkrInstruments({
+      api: {
+        getMatchingSymbols: async () => [{
+          contract: { conId: 999, symbol: "SLOW", secType: SecType.IND, primaryExch: "EUREX", currency: "EUR" },
+          derivativeSecTypes: [SecType.FUT],
+        }],
+        getContractDetails: async () => new Promise<ContractDetails[]>((resolve) => setTimeout(() => resolve([]), 300)),
+      } as any,
+      searchExpansionTimeoutMs: 25,
+    }, "Slow Index");
+    expect(slowResults.map((row) => row.symbol)).toEqual(["SLOW"]);
+  });
+
+  test("resolves futures local symbols with no broker ref without sending SMART", async () => {
+    const service = new IbkrGatewayService("ibkr-noref");
+    const detailCalls: Contract[] = [];
+    const snapshotCalls: Contract[] = [];
+
+    (service as any).connect = async () => {};
+    (service as any).api = {
+      isConnected: true,
+      setMarketDataType() {},
+      getMatchingSymbols: async () => [],
+      getContractDetails: async (contract: Contract) => {
+        detailCalls.push(contract);
+        if (contract.exchange === "SMART") {
+          throw new Error("No security definition has been found for the request");
+        }
+        if (contract.secType === SecType.FUT && contract.localSymbol === "FDXS 20261218 M") {
+          return [fdxsDec2026];
+        }
+        if (contract.secType === SecType.FUT && contract.localSymbol === "ESZ6") {
+          return [esDec2026];
+        }
+        return [];
+      },
+      getMarketDataSnapshot: async (contract: Contract) => {
+        snapshotCalls.push(contract);
+        if (contract.exchange === "SMART" || !contract.exchange) {
+          throw new Error("No security definition has been found for the request");
+        }
+        return new Map([
+          [IBApiTickType.LAST, { value: contract.symbol === "DAX" ? 23510 : 6120, ingressTm: 1_700_000_000_000 }],
+          [IBApiTickType.CLOSE, { value: contract.symbol === "DAX" ? 23400 : 6100, ingressTm: 1_700_000_000_000 }],
+        ]);
+      },
+    };
+
+    const fdxsQuote = await service.getQuote("FDXS 20261218 M", gatewayConfig, "", null);
+    const esQuote = await service.getQuote("ESZ6", gatewayConfig, "", null);
+
+    expect(detailCalls.some((c) => c.exchange === "SMART")).toBe(false);
+    expect(snapshotCalls).toEqual([
+      expect.objectContaining({ conId: 794181939, symbol: "DAX", localSymbol: "FDXS 20261218 M", secType: SecType.FUT, exchange: "EUREX" }),
+      expect.objectContaining({ conId: 495512572, symbol: "ES", localSymbol: "ESZ6", secType: SecType.FUT, exchange: "CME" }),
+    ]);
+    expect(fdxsQuote).toMatchObject({ symbol: "FDXS 20261218 M", price: 23510, exchangeName: "EUREX", instrumentType: "FUTURE" });
+    expect(esQuote).toMatchObject({ symbol: "ESZ6", price: 6120, exchangeName: "CME", instrumentType: "FUTURE" });
   });
 });

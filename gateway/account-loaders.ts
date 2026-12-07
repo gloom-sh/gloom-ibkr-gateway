@@ -1,6 +1,7 @@
 import {
   EventName,
   type Contract,
+  type ContractDetails,
   type IBApiNext,
 } from "@stoqey/ib";
 import { firstValueFrom, filter, take, timeout } from "rxjs";
@@ -17,7 +18,15 @@ import {
   type AccountPnlSnapshot,
   type AccountSummaryTags,
 } from "./account-summary";
-import { contractToBrokerRef } from "./contracts";
+import {
+  contractToBrokerRef,
+  firstNonSmartExchange,
+  formatContractDisplayName,
+  nonSmartExchange,
+  toRoutableContract,
+  usesSmartRouting,
+} from "./contracts";
+import { getIbkrContractDetailsByConId } from "./instrument-lookup";
 import { openIbkrOrderToBrokerOrder, type OpenIbkrOrder } from "./orders";
 import { getIbkrPriceDivisor, normalizeIbkrPriceValue } from "./price-normalization";
 import {
@@ -45,6 +54,10 @@ interface GatewayAccountLoadOptions {
 interface GatewayApiOptions {
   api: IBApiNext;
   instanceId?: string;
+}
+
+interface GatewayPositionLoadOptions extends GatewayApiOptions {
+  contractDetailsByConId?: Map<number, ContractDetails>;
 }
 
 const gatewayLog = debugLog.createLogger("ibkr-gateway");
@@ -122,32 +135,101 @@ export async function loadIbkrAccounts({
 export async function loadIbkrPositions({
   api,
   instanceId,
-}: GatewayApiOptions): Promise<BrokerPosition[]> {
+  contractDetailsByConId,
+}: GatewayPositionLoadOptions): Promise<BrokerPosition[]> {
   const update = await firstValueFrom(api.getPositions().pipe(take(1), timeout(10_000)));
   const portfolioSnapshots = await loadPortfolioSnapshotsForAccounts(api, instanceId, [...update.all.keys()]);
-  const positions: BrokerPosition[] = [];
+  const rawPositions: Array<{
+    accountId: string;
+    position: any;
+    portfolioSnapshot?: AccountPortfolioSnapshotPosition;
+    mergedContract: Contract;
+  }> = [];
+
   for (const [accountId, accountPositions] of update.all) {
     for (const position of accountPositions) {
       if (!position.contract.symbol) continue;
       const portfolioSnapshot = portfolioSnapshots.get(buildPortfolioPositionKey(accountId, position.contract));
-      const priceDivisor = getIbkrPriceDivisor(position.contract);
-      positions.push({
-        ticker: position.contract.localSymbol || position.contract.symbol,
-        exchange: position.contract.primaryExch || position.contract.exchange || "",
-        shares: Math.abs(position.pos),
-        avgCost: portfolioSnapshot?.avgCost ?? position.avgCost,
-        currency: position.contract.currency || "USD",
-        accountId,
-        name: position.contract.description || position.contract.localSymbol || position.contract.symbol,
-        assetCategory: position.contract.secType,
-        markPrice: normalizeIbkrPriceValue(portfolioSnapshot?.marketPrice ?? position.marketPrice, priceDivisor),
-        marketValue: portfolioSnapshot?.marketValue ?? position.marketValue,
-        unrealizedPnl: portfolioSnapshot?.unrealizedPNL ?? position.unrealizedPNL,
-        side: position.pos < 0 ? "short" : "long",
-        multiplier: position.contract.multiplier,
-        brokerContract: contractToBrokerRef(position.contract, instanceId),
-      });
+      const mergedContract: Contract = {
+        ...position.contract,
+        exchange: position.contract.exchange?.trim() || portfolioSnapshot?.contract?.exchange?.trim() || undefined,
+        primaryExch: position.contract.primaryExch?.trim() || portfolioSnapshot?.contract?.primaryExch?.trim() || undefined,
+        description: position.contract.description?.trim() || portfolioSnapshot?.contract?.description?.trim() || undefined,
+      };
+      rawPositions.push({ accountId, position, portfolioSnapshot, mergedContract });
     }
+  }
+
+  const resolvedDetailsByConId = new Map<number, ContractDetails>();
+  if (typeof api.getContractDetails === "function") {
+    const missingExchangeConIds = [...new Set(
+      rawPositions
+        .map(({ mergedContract }) => mergedContract)
+        .filter((contract) => (
+          typeof contract.conId === "number"
+          && Number.isFinite(contract.conId)
+          && contract.conId > 0
+          && !nonSmartExchange(contract.exchange)
+          && !nonSmartExchange(contract.primaryExch)
+          && !usesSmartRouting(contract.secType, contract.currency)
+        ))
+        .map((contract) => contract.conId!),
+    )];
+
+    await Promise.all(missingExchangeConIds.map(async (conId) => {
+      try {
+        const detail = await getIbkrContractDetailsByConId(
+          { api, instanceId, contractDetailsByConId },
+          conId,
+        );
+        resolvedDetailsByConId.set(conId, detail);
+      } catch {
+        // Leave the raw position contract intact; quote/order paths will retry by conId.
+      }
+    }));
+  }
+
+  const positions: BrokerPosition[] = [];
+  for (const { accountId, position, portfolioSnapshot, mergedContract } of rawPositions) {
+    const resolvedDetail = mergedContract.conId != null
+      ? resolvedDetailsByConId.get(mergedContract.conId)
+      : undefined;
+    const effectiveContract = resolvedDetail
+      ? toRoutableContract(
+        {
+          ...mergedContract,
+          ...resolvedDetail.contract,
+        },
+        resolvedDetail.validExchanges,
+      )
+      : toRoutableContract(mergedContract);
+    const priceDivisor = getIbkrPriceDivisor(effectiveContract, resolvedDetail);
+    const listingExchange = nonSmartExchange(effectiveContract.primaryExch)
+      ?? nonSmartExchange(effectiveContract.exchange)
+      ?? firstNonSmartExchange(resolvedDetail?.validExchanges)
+      ?? (usesSmartRouting(effectiveContract.secType, effectiveContract.currency)
+        ? (mergedContract.primaryExch || mergedContract.exchange || "")
+        : "");
+    const fallbackName = effectiveContract.localSymbol || effectiveContract.symbol || "";
+    const displayName = mergedContract.description
+      || (resolvedDetail ? formatContractDisplayName(resolvedDetail, fallbackName) : fallbackName);
+
+    positions.push({
+      ticker: effectiveContract.localSymbol || effectiveContract.symbol || "",
+      exchange: listingExchange,
+      shares: Math.abs(position.pos),
+      avgCost: portfolioSnapshot?.avgCost ?? position.avgCost,
+      currency: effectiveContract.currency || "USD",
+      accountId,
+      name: displayName,
+      assetCategory: effectiveContract.secType,
+      markPrice: normalizeIbkrPriceValue(portfolioSnapshot?.marketPrice ?? position.marketPrice, priceDivisor),
+      marketValue: portfolioSnapshot?.marketValue ?? position.marketValue,
+      unrealizedPnl: portfolioSnapshot?.unrealizedPNL ?? position.unrealizedPNL,
+      side: position.pos < 0 ? "short" : "long",
+      multiplier: effectiveContract.multiplier,
+      brokerContract: contractToBrokerRef(effectiveContract, instanceId),
+    });
   }
   return positions;
 }

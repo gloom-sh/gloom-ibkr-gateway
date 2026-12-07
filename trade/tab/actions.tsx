@@ -13,6 +13,7 @@ import { isGatewayConfigured, type IbkrConfig } from "gloom-ibkr/config";
 import { ChoiceDialog, InputDialog } from "gloom-ibkr/dialogs";
 import type { ibkrGatewayManager } from "../../gateway/service";
 import { refreshGatewayData } from "../../gateway/helpers";
+import { usesSmartRouting } from "../../gateway/routing";
 import {
   getTradeTicketState,
   setTradeTicketBusy,
@@ -213,11 +214,15 @@ export function useTradeTabActions({
           ? { ...result.brokerContract, brokerInstanceId: result.brokerContract.brokerInstanceId ?? selectedInstance.id }
           : undefined,
       }));
-      const choices = results.slice(0, 12).map((result, index) => ({
-        id: String(index),
-        label: `${result.symbol} ${result.type}`.trim(),
-        description: `${selectedInstance.label} · ${result.name} · ${result.exchange || "SMART"}`,
-      }));
+      const choices = results.slice(0, 12).map((result, index) => {
+        const exchangeLabel = result.exchange
+          || (usesSmartRouting(result.type, result.currency) ? "SMART" : "");
+        return {
+          id: String(index),
+          label: `${result.symbol} ${result.type}`.trim(),
+          description: [selectedInstance.label, result.name, exchangeLabel].filter(Boolean).join(" · "),
+        };
+      });
       if (choices.length === 0) {
         setTradeTicketMessage(symbol, undefined, `No IBKR contracts matched "${search}".`, ticker);
         return;
