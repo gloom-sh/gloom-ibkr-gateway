@@ -21,6 +21,7 @@ import type { BrokerConnectionStatus } from "gloomberb/types/broker";
 import type { BrokerContractRef } from "gloomberb/types/instrument";
 import { brokerRefToContract, toRoutableContract } from "../contracts";
 import { searchIbkrInstruments } from "../instrument-lookup";
+import { IBKR_DATA_TIMEOUT } from "../timeouts";
 import {
   ibkrGatewayManager,
   setNativeIbkrGatewayModuleLoader,
@@ -1530,6 +1531,60 @@ describe("IBKR futures routing, lookup, and search", () => {
       });
     } finally {
       if (stallTimer) clearTimeout(stallTimer);
+    }
+  });
+
+  test("honors an explicit IBKR_DATA_TIMEOUT search budget for the trade ticket when getMatchingSymbols answers after 1s", async () => {
+    const service = new IbkrGatewayService("ibkr-ticket-search");
+    (service as any).connect = async () => {};
+    (service as any).api = {
+      isConnected: true,
+      getMatchingSymbols: () => new Promise((resolve) => {
+        setTimeout(() => resolve([{
+          contract: {
+            conId: 265598,
+            symbol: "AAPL",
+            localSymbol: "AAPL",
+            secType: SecType.STK,
+            primaryExch: "NASDAQ",
+            currency: "USD",
+            description: "Apple Inc.",
+          },
+          derivativeSecTypes: [SecType.OPT],
+        }]), 1_000);
+      }),
+      getContractDetails: async () => [],
+    };
+
+    const ticketResults = await service.searchInstruments("AAPL", gatewayConfig, IBKR_DATA_TIMEOUT);
+    expect(ticketResults.map((row) => row.symbol)).toEqual(["AAPL"]);
+
+    // Verify the service facade forwards timeoutMs to remote.invoke and omits it when default.
+    const remoteCalls: Array<{ method: string; args?: unknown[] }> = [];
+    const instanceId = "ibkr-remote-search-budget";
+    setBrokerRemoteClient({
+      invoke: async <T,>(_id: string, method: string, args?: unknown[]) => {
+        remoteCalls.push({ method, args });
+        return [] as unknown as T;
+      },
+      getStatus: () => ({ state: "connected", updatedAt: 1 }),
+      subscribeStatus: () => () => {},
+      subscribeQuotes: () => () => {},
+      subscribeOrders: () => () => {},
+      removeInstance: async () => {},
+      destroyAll: async () => {},
+    });
+    try {
+      const facade = ibkrGatewayManager.getService(instanceId);
+      await facade.searchInstruments("AAPL", gatewayConfig);
+      await facade.searchInstruments("AAPL", gatewayConfig, IBKR_DATA_TIMEOUT);
+      expect(remoteCalls).toEqual([
+        { method: "searchInstruments", args: ["AAPL"] },
+        { method: "searchInstruments", args: ["AAPL", IBKR_DATA_TIMEOUT] },
+      ]);
+    } finally {
+      setBrokerRemoteClient(null);
+      await ibkrGatewayManager.removeInstance(instanceId);
     }
   });
 

@@ -203,9 +203,13 @@ export class IbkrGatewayService {
     });
   }
 
-  async searchInstruments(query: string, config: IbkrGatewayConfig): Promise<InstrumentSearchResult[]> {
+  async searchInstruments(
+    query: string,
+    config: IbkrGatewayConfig,
+    timeoutMs?: number,
+  ): Promise<InstrumentSearchResult[]> {
     await this.connect(config);
-    return searchIbkrInstruments(this.getInstrumentLookupContext(), query);
+    return searchIbkrInstruments(this.getInstrumentLookupContext(timeoutMs), query);
   }
 
   async getAccounts(config: IbkrGatewayConfig): Promise<BrokerAccount[]> {
@@ -526,12 +530,13 @@ export class IbkrGatewayService {
     return getIbkrPrimaryContractDetails(this.api!, contract, this.contractDetailsByConId);
   }
 
-  private getInstrumentLookupContext(): IbkrInstrumentLookupContext {
+  private getInstrumentLookupContext(searchTimeoutMs?: number): IbkrInstrumentLookupContext {
     return {
       api: this.api!,
       instanceId: this.instanceId,
       contractDetailsByConId: this.contractDetailsByConId,
       futuresSearchCache: this.futuresSearchCache,
+      ...(searchTimeoutMs != null ? { searchTimeoutMs } : {}),
     };
   }
 

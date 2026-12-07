@@ -260,11 +260,19 @@ class IbkrGatewayServiceFacade {
     return executions;
   }
 
-  async searchInstruments(query: string, config: IbkrGatewayConfig): Promise<InstrumentSearchResult[]> {
+  async searchInstruments(
+    query: string,
+    config: IbkrGatewayConfig,
+    timeoutMs?: number,
+  ): Promise<InstrumentSearchResult[]> {
     const remote = getBrokerRemoteClient();
     return remote
-      ? remote.invoke(this.instanceId, "searchInstruments", [query])
-      : (await getNativeService(this.instanceId)).searchInstruments(query, config);
+      ? remote.invoke(
+        this.instanceId,
+        "searchInstruments",
+        timeoutMs == null ? [query] : [query, timeoutMs],
+      )
+      : (await getNativeService(this.instanceId)).searchInstruments(query, config, timeoutMs);
   }
 
   async getTickerFinancials(
