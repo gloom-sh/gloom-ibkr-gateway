@@ -215,16 +215,24 @@ async function fetchCachedFuturesDetails(
   }
 }
 
+interface DirectFuturesResult {
+  details: ContractDetails[];
+  satisfiedSymbols: Set<string>;
+  isTradingClassMatch: boolean;
+}
+
+const EMPTY_DIRECT_FUTURES: DirectFuturesResult = {
+  details: [],
+  satisfiedSymbols: new Set<string>(),
+  isTradingClassMatch: false,
+};
+
 async function searchDirectFuturesRoot(
   context: IbkrInstrumentLookupContext,
   baseQuery: string,
   futuresRequested: boolean,
   getRemainingBudget: () => number,
-): Promise<{
-  details: ContractDetails[];
-  satisfiedSymbols: Set<string>;
-  isTradingClassMatch: boolean;
-}> {
+): Promise<DirectFuturesResult> {
   const satisfiedSymbols = new Set<string>();
   if (!baseQuery || isFuturesLocalSymbol(baseQuery)) {
     return { details: [], satisfiedSymbols, isTradingClassMatch: false };
@@ -359,50 +367,81 @@ export async function searchIbkrInstruments(
   const remainingBudget = () => Math.max(0, searchBudgetMs - (Date.now() - startedAt));
   const upperBase = baseQuery.toUpperCase();
 
-  let matchingResult: ContractDescription[] | undefined;
   const matchingPromise = withTimeout(
     context.api.getMatchingSymbols(baseQuery),
     IBKR_DATA_TIMEOUT,
     "getMatchingSymbols",
-  )
-    .catch(() => [] as ContractDescription[])
-    .then((result) => {
-      matchingResult = result;
-      return result;
+  ).catch(() => [] as ContractDescription[]);
+
+  const directPromise = withTimeout(
+    getIbkrDirectContractMatchEntries(context, baseQuery),
+    IBKR_DATA_TIMEOUT,
+    "getDirectContractMatches",
+  ).catch(() => [] as DirectContractMatchEntry[]);
+
+  const futuresPromise = withTimeout(
+    searchDirectFuturesRoot(context, baseQuery, futuresRequested, remainingBudget),
+    searchBudgetMs,
+    "searchDirectFuturesRoot",
+  ).catch(() => EMPTY_DIRECT_FUTURES);
+
+  // Cut pending symbol matching or direct lookup short at the 650ms budget only
+  // when other rows are already ready to return; when nothing is ready yet,
+  // keep waiting up to IBKR_DATA_TIMEOUT so slow gateways still answer callers
+  // such as the trade ticket (for example a 900ms OCC option lookup).
+  const [descriptions, directMatchEntries, directFutures] = await new Promise<
+    [ContractDescription[], DirectContractMatchEntry[], DirectFuturesResult]
+  >((resolve) => {
+    let descriptions: ContractDescription[] = [];
+    let directEntries: DirectContractMatchEntry[] = [];
+    let futures: DirectFuturesResult = EMPTY_DIRECT_FUTURES;
+    let matchingDone = false;
+    let directDone = false;
+    let futuresDone = false;
+    let budgetElapsed = false;
+    let finished = false;
+
+    const hasReadyRows = () =>
+      descriptions.length > 0 || directEntries.length > 0 || futures.details.length > 0;
+
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(budgetTimer);
+      resolve([descriptions, directEntries, futures]);
+    };
+
+    const maybeFinish = () => {
+      if (matchingDone && directDone && futuresDone) {
+        finish();
+        return;
+      }
+      if (budgetElapsed && hasReadyRows()) {
+        finish();
+      }
+    };
+
+    const budgetTimer = setTimeout(() => {
+      budgetElapsed = true;
+      maybeFinish();
+    }, searchBudgetMs);
+
+    void matchingPromise.then((result) => {
+      descriptions = result;
+      matchingDone = true;
+      maybeFinish();
     });
-
-  const [directMatchEntries, directFutures] = await Promise.all([
-    withTimeout(
-      getIbkrDirectContractMatchEntries(context, baseQuery, remainingBudget),
-      searchBudgetMs,
-      "getDirectContractMatches",
-    ).catch(() => [] as DirectContractMatchEntry[]),
-    withTimeout(
-      searchDirectFuturesRoot(context, baseQuery, futuresRequested, remainingBudget),
-      searchBudgetMs,
-      "searchDirectFuturesRoot",
-    ).catch(() => ({
-      details: [] as ContractDetails[],
-      satisfiedSymbols: new Set<string>(),
-      isTradingClassMatch: false,
-    })),
-  ]);
-
-  // Cut symbol matching short at the 650ms budget only when futures or direct
-  // matches are already ready to return; otherwise wait up to IBKR_DATA_TIMEOUT
-  // so slower gateways still answer non-interactive callers like the trade ticket.
-  const hasReadyRows = directMatchEntries.length > 0 || directFutures.details.length > 0;
-  let descriptions: ContractDescription[];
-  if (matchingResult !== undefined) {
-    descriptions = matchingResult;
-  } else if (hasReadyRows) {
-    const waitMs = remainingBudget();
-    descriptions = waitMs > 0
-      ? await withTimeout(matchingPromise, waitMs, "getMatchingSymbols").catch(() => [] as ContractDescription[])
-      : [];
-  } else {
-    descriptions = await matchingPromise;
-  }
+    void directPromise.then((result) => {
+      directEntries = result;
+      directDone = true;
+      maybeFinish();
+    });
+    void futuresPromise.then((result) => {
+      futures = result;
+      futuresDone = true;
+      maybeFinish();
+    });
+  });
   const directMatches = directMatchEntries.map((entry) => entry.result);
 
   const collectedFutures: ContractDetails[] = [...directFutures.details];
@@ -486,6 +525,10 @@ export async function searchIbkrInstruments(
   return [...merged.values()];
 }
 
+function normalizeLocalSymbol(value?: string | null): string {
+  return (value ?? "").trim().replace(/\s+/g, " ").toUpperCase();
+}
+
 function expiryMatches(requested: string, candidate?: string): boolean {
   const req = requested.trim();
   const cand = candidate?.trim() ?? "";
@@ -502,6 +545,14 @@ function matchesRequestedBrokerRef(
   const candidateSecType = normalizeIbkrSecType(candidate.secType);
   if (requestedSecType && candidateSecType !== requestedSecType) {
     return false;
+  }
+
+  const requestedLocalSymbol = normalizeLocalSymbol(requested.localSymbol);
+  if (requestedLocalSymbol) {
+    const candidateLocalSymbol = normalizeLocalSymbol(candidate.localSymbol || candidate.symbol);
+    if (candidateLocalSymbol !== requestedLocalSymbol) {
+      return false;
+    }
   }
 
   const requestedExpiry = requested.lastTradeDateOrContractMonth?.trim();
@@ -569,9 +620,11 @@ async function resolveRoutableBrokerRef(
         IBKR_DATA_TIMEOUT,
         "getDirectContractMatches",
       );
+      const requestedLocalSymbol = normalizeLocalSymbol(ref.localSymbol);
       const matching = directEntries.filter(({ result }) => {
         if (!result.brokerContract) return false;
         if (!matchesRequestedBrokerRef(ref, result.brokerContract)) return false;
+        if (requestedLocalSymbol) return true;
         return findExactSymbolMatch([result], lookupQuery) != null
           || (isFuturesLocalSymbol(lookupQuery) && directEntries.length === 1);
       });
@@ -669,7 +722,6 @@ export async function getIbkrPrimaryContractDetails(
 async function getIbkrDirectContractMatchEntries(
   context: IbkrInstrumentLookupContext,
   query: string,
-  getRemainingBudget?: () => number,
 ): Promise<DirectContractMatchEntry[]> {
   const trimmed = query.trim();
   if (!trimmed || typeof context.api.getContractDetails !== "function") return [];
@@ -678,12 +730,10 @@ async function getIbkrDirectContractMatchEntries(
   const entries: DirectContractMatchEntry[] = [];
 
   for (const candidate of buildDirectContractCandidates(trimmed)) {
-    const timeoutMs = getRemainingBudget ? getRemainingBudget() : IBKR_DATA_TIMEOUT;
-    if (timeoutMs <= 0) break;
     try {
       const details = await withTimeout(
         context.api.getContractDetails(candidate),
-        timeoutMs,
+        IBKR_DATA_TIMEOUT,
         "getDirectContractDetails",
       );
       if (details.length === 0) continue;

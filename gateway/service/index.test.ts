@@ -7,6 +7,7 @@ import {
   ConnectionState,
   EventName,
   IBApiTickType,
+  OptionType,
   SecType,
   WhatToShow,
   type Contract,
@@ -1501,26 +1502,30 @@ describe("IBKR futures routing, lookup, and search", () => {
     expect(slowResults.map((row) => row.symbol)).toEqual(["SLOW"]);
   });
 
-  test("returns ready futures rows within search budget when getMatchingSymbols stalls", async () => {
-    let stallTimer: ReturnType<typeof setTimeout> | undefined;
-    let releaseStall: (() => void) | undefined;
+  test("returns ready futures rows within search budget when getMatchingSymbols or direct lookup stalls", async () => {
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    const releases: Array<() => void> = [];
     const startedAt = Date.now();
     try {
       const results = await searchIbkrInstruments({
         api: {
           getMatchingSymbols: () => new Promise((resolve) => {
-            releaseStall = () => resolve([]);
-            stallTimer = setTimeout(() => resolve([]), 5_000);
+            releases.push(() => resolve([]));
+            timers.push(setTimeout(() => resolve([]), 5_000));
           }),
           getContractDetails: async (contract: Contract) => {
-            if (contract.secType === SecType.FUT && contract.symbol === "DAX" && contract.tradingClass === "FDXS") {
+            if (contract.secType === SecType.FUT && contract.symbol === "DAX") {
               return [fdxsDec2026];
             }
-            return [];
+            // Direct SMART lookup stalls while futures are already ready.
+            return new Promise((resolve) => {
+              releases.push(() => resolve([]));
+              timers.push(setTimeout(() => resolve([]), 5_000));
+            });
           },
         } as any,
         searchTimeoutMs: 40,
-      }, "FDXS");
+      }, "DAX");
 
       const elapsedMs = Date.now() - startedAt;
       expect(elapsedMs).toBeLessThan(400);
@@ -1531,9 +1536,53 @@ describe("IBKR futures routing, lookup, and search", () => {
         exchange: "EUREX",
       });
     } finally {
-      if (stallTimer) clearTimeout(stallTimer);
-      releaseStall?.();
+      for (const timer of timers) clearTimeout(timer);
+      for (const release of releases) release();
     }
+  });
+
+  test("keeps waiting for a 900ms direct OCC option lookup when nothing else is ready", async () => {
+    const occOptionDetails: ContractDetails = {
+      contract: {
+        conId: 777001,
+        symbol: "SPY",
+        localSymbol: "SPY 260619C00500000",
+        secType: SecType.OPT,
+        exchange: "SMART",
+        currency: "USD",
+        lastTradeDateOrContractMonth: "20260619",
+        right: OptionType.Call,
+        strike: 500,
+        multiplier: 100,
+      },
+      longName: "SPY Jun19'26 500 Call",
+      validExchanges: "SMART,CBOE",
+    } as ContractDetails;
+    const service = new IbkrGatewayService("ibkr-slow-occ");
+    (service as any).connect = async () => {};
+    (service as any).api = {
+      isConnected: true,
+      getMatchingSymbols: async () => [],
+      getContractDetails: (contract: Contract) => new Promise<ContractDetails[]>((resolve) => {
+        if (contract.secType === SecType.OPT && contract.localSymbol === "SPY 260619C00500000") {
+          setTimeout(() => resolve([occOptionDetails]), 900);
+          return;
+        }
+        resolve([]);
+      }),
+    };
+
+    const results = await service.searchInstruments("SPY 260619C00500000", gatewayConfig);
+    expect(results.map((row) => row.symbol)).toEqual(["SPY 260619C00500000"]);
+    expect(results[0]?.brokerContract).toMatchObject({
+      conId: 777001,
+      symbol: "SPY",
+      localSymbol: "SPY 260619C00500000",
+      secType: "OPT",
+      exchange: "SMART",
+      right: "C",
+      strike: 500,
+    });
   });
 
   test("keeps waiting for a 1s getMatchingSymbols response when no futures or direct matches are ready", async () => {
@@ -1596,8 +1645,18 @@ describe("IBKR futures routing, lookup, and search", () => {
         if (contract.localSymbol === "DAX" && contract.exchange === "SMART") {
           return [daxEtfDetail];
         }
-        // Only the exact Dec 2026 FDXS contract resolves by local symbol.
+        // Only the exact Dec 2026 FDXS contract resolves by local symbol or by class+date fallback.
         if (contract.secType === SecType.FUT && contract.localSymbol === "FDXS 20261218 M" && !contract.symbol) {
+          return [fdxsDec2026];
+        }
+        if (
+          contract.secType === SecType.FUT
+          && contract.symbol === "DAX"
+          && contract.tradingClass === "FDXS"
+          && contract.lastTradeDateOrContractMonth === "20261218"
+          && !contract.localSymbol
+          && !contract.exchange
+        ) {
           return [fdxsDec2026];
         }
         return [];
@@ -1644,7 +1703,27 @@ describe("IBKR futures routing, lookup, and search", () => {
     })).rejects.toThrow();
     expect(rawApi.placedOrders).toHaveLength(0);
 
-    // 3. Matching no-conId FDXS local-symbol FUT ref still resolves and submits on EUREX.
+    // 3. Mismatched localSymbol suffix must fail closed even when the class/date probe returns a singleton match.
+    await expect(service.placeOrder(gatewayConfig, {
+      accountId: "DU12345",
+      action: "BUY",
+      orderType: "MKT",
+      quantity: 1,
+      tif: "DAY",
+      contract: {
+        brokerId: "ibkr",
+        symbol: "DAX",
+        localSymbol: "FDXS 20261218 X",
+        secType: "FUT",
+        exchange: "EUREX",
+        currency: "EUR",
+        lastTradeDateOrContractMonth: "20261218",
+        tradingClass: "FDXS",
+      },
+    })).rejects.toThrow();
+    expect(rawApi.placedOrders).toHaveLength(0);
+
+    // 4. Matching no-conId FDXS local-symbol FUT ref still resolves and submits on EUREX.
     const submitted = await service.placeOrder(gatewayConfig, {
       accountId: "DU12345",
       action: "BUY",
