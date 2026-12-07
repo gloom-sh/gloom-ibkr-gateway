@@ -216,7 +216,7 @@ export function useTradeTabActions({
       }));
       const choices = results.slice(0, 12).map((result, index) => {
         const exchangeLabel = result.exchange
-          || (usesSmartRouting(result.type, result.currency) ? "SMART" : "");
+          || (usesSmartRouting(result.type) ? "SMART" : "");
         return {
           id: String(index),
           label: `${result.symbol} ${result.type}`.trim(),

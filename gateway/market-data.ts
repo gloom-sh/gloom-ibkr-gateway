@@ -127,7 +127,7 @@ function resolveIbkrListingExchange(
 function resolveIbkrRoutingExchange(current: Quote | undefined, contract: Contract): string | undefined {
   return current?.routingExchangeName
     ?? (contract.exchange?.trim() || undefined)
-    ?? (usesSmartRouting(contract.secType, contract.currency) ? "SMART" : undefined);
+    ?? (usesSmartRouting(contract.secType) ? "SMART" : undefined);
 }
 
 function ibkrVenueFields(

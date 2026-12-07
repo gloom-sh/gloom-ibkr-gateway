@@ -840,7 +840,7 @@ describe("IBKR futures routing, lookup, and search", () => {
     validExchanges: "CME,QBALGO",
   });
 
-  test("brokerRefToContract keeps SMART for stocks, ETFs, and US options, and uses native venues for non-SMART types", () => {
+  test("brokerRefToContract routes only FUT/FOP/CONTFUT/IND/CASH/CRYPTO natively and keeps SMART for stocks, ETFs, CFDs, and options", () => {
     expect(brokerRefToContract({
       brokerId: "ibkr",
       conId: 265598,
@@ -881,6 +881,7 @@ describe("IBKR futures routing, lookup, and search", () => {
       currency: "USD",
     });
 
+    // Non-USD options and CFDs (plus bonds, warrants, funds, commodities) keep SMART routing.
     expect(brokerRefToContract({
       brokerId: "ibkr",
       symbol: "DAX",
@@ -889,18 +890,48 @@ describe("IBKR futures routing, lookup, and search", () => {
       currency: "EUR",
     })).toMatchObject({
       secType: SecType.OPT,
-      exchange: "EUREX",
-      primaryExch: undefined,
+      exchange: "SMART",
+      primaryExch: "EUREX",
       currency: "EUR",
     });
+
+    expect(brokerRefToContract({
+      brokerId: "ibkr",
+      conId: 111767879,
+      symbol: "SAP",
+      secType: "CFD",
+      exchange: "SMART",
+      primaryExchange: "IBIS",
+      currency: "EUR",
+    })).toMatchObject({
+      conId: 111767879,
+      secType: SecType.CFD,
+      exchange: "SMART",
+      primaryExch: "IBIS",
+      currency: "EUR",
+    });
+
+    for (const secType of ["BOND", "WAR", "FUND", "CMDTY"] as const) {
+      expect(brokerRefToContract({
+        brokerId: "ibkr",
+        symbol: "TEST",
+        secType,
+        exchange: "SMART",
+        currency: "USD",
+      })).toMatchObject({
+        secType,
+        exchange: "SMART",
+        currency: "USD",
+      });
+    }
 
     for (const [secType, exchange, currency] of [
       ["FUT", "EUREX", "EUR"],
       ["FOP", "CME", "USD"],
+      ["CONTFUT", "CME", "USD"],
       ["IND", "EUREX", "EUR"],
       ["CASH", "IDEALPRO", "USD"],
       ["CRYPTO", "PAXOS", "USD"],
-      ["CONTFUT", "CME", "USD"],
     ] as const) {
       expect(brokerRefToContract({
         brokerId: "ibkr",

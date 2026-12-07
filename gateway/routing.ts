@@ -16,19 +16,23 @@ export function normalizeIbkrSecType(secType?: string | null): string | undefine
 }
 
 /**
- * IBKR routes stocks, ETFs, and US options through SMART. Futures (FUT),
- * futures options (FOP), continuous futures (CONTFUT), indices (IND), spot FX
- * (CASH), crypto (CRYPTO), non-US options, bonds, and similar contracts must
- * target their native exchange instead.
+ * IBKR security types that SMART routing rejects and that must target their
+ * native exchange instead. Every other secType (including stocks, ETFs,
+ * options in any currency, CFDs, bonds, warrants, funds, and commodities)
+ * keeps SMART routing.
  */
-export function usesSmartRouting(secType?: string | null, currency?: string | null): boolean {
+const NATIVE_EXCHANGE_SEC_TYPES = new Set([
+  "FUT",
+  "FOP",
+  "CONTFUT",
+  "IND",
+  "CASH",
+  "CRYPTO",
+]);
+
+export function usesSmartRouting(secType?: string | null): boolean {
   const normalized = normalizeIbkrSecType(secType);
-  if (!normalized || normalized === "STK") return true;
-  if (normalized === "OPT") {
-    const normalizedCurrency = currency?.trim().toUpperCase();
-    return !normalizedCurrency || normalizedCurrency === "USD";
-  }
-  return false;
+  return !normalized || !NATIVE_EXCHANGE_SEC_TYPES.has(normalized);
 }
 
 export function nonSmartExchange(value?: string | null): string | undefined {

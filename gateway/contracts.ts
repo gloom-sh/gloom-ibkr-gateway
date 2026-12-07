@@ -127,7 +127,7 @@ export function toRoutableContract(contract: Contract, validExchanges?: string):
   const directExchange = nonSmartExchange(contract.exchange);
   const validExchange = firstNonSmartExchange(validExchanges);
 
-  if (usesSmartRouting(secType, contract.currency)) {
+  if (usesSmartRouting(secType)) {
     return {
       ...contract,
       secType,
@@ -187,7 +187,7 @@ export function brokerRefToContract(ref: BrokerContractRef): Contract {
   const secType = (normalizeIbkrSecType(ref.secType) as SecType | undefined) ?? SecType.STK;
   const primaryExch = nonSmartExchange(ref.primaryExchange);
   const directExchange = nonSmartExchange(ref.exchange);
-  const smart = usesSmartRouting(secType, ref.currency);
+  const smart = usesSmartRouting(secType);
   const parsedMultiplier = ref.multiplier != null && ref.multiplier !== "" ? Number(ref.multiplier) : undefined;
   const multiplier = parsedMultiplier != null && Number.isFinite(parsedMultiplier) && parsedMultiplier > 0
     ? parsedMultiplier

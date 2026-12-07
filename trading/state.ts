@@ -69,7 +69,7 @@ export function normalizeContract(ticker: TickerRecord): BrokerContractRef {
   if (brokerContract) return brokerContract;
 
   const secType = normalizeIbkrSecType(ticker.metadata.assetCategory) ?? "STK";
-  const smart = usesSmartRouting(secType, ticker.metadata.currency);
+  const smart = usesSmartRouting(secType);
   const exchange = nonSmartExchange(ticker.metadata.exchange);
 
   return {
@@ -204,7 +204,7 @@ export function setTradeTicketInstrument(
   ticker?: TickerRecord | null,
 ): void {
   const secType = normalizeIbkrSecType(result.type) ?? "STK";
-  const smart = usesSmartRouting(secType, result.currency);
+  const smart = usesSmartRouting(secType);
   const exchange = nonSmartExchange(result.exchange);
   const contract = result.brokerContract ?? {
     brokerId: "ibkr",

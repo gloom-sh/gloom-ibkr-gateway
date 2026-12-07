@@ -171,7 +171,7 @@ export async function loadIbkrPositions({
           && contract.conId > 0
           && !nonSmartExchange(contract.exchange)
           && !nonSmartExchange(contract.primaryExch)
-          && !usesSmartRouting(contract.secType, contract.currency)
+          && !usesSmartRouting(contract.secType)
         ))
         .map((contract) => contract.conId!),
     )];
@@ -207,7 +207,7 @@ export async function loadIbkrPositions({
     const listingExchange = nonSmartExchange(effectiveContract.primaryExch)
       ?? nonSmartExchange(effectiveContract.exchange)
       ?? firstNonSmartExchange(resolvedDetail?.validExchanges)
-      ?? (usesSmartRouting(effectiveContract.secType, effectiveContract.currency)
+      ?? (usesSmartRouting(effectiveContract.secType)
         ? (mergedContract.primaryExch || mergedContract.exchange || "")
         : "");
     const fallbackName = effectiveContract.localSymbol || effectiveContract.symbol || "";
