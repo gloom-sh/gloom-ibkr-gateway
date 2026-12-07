@@ -130,3 +130,21 @@ export function parseIbkrExpiry(raw?: string | null): ParsedIbkrExpiry | undefin
 export function normalizeIbkrExpiry(raw?: string | null): string | undefined {
   return parseIbkrExpiry(raw)?.date;
 }
+
+/**
+ * Validates and normalizes an explicit IBKR contract expiry. Empty or absent
+ * values return `undefined`; a non-empty value that cannot be parsed as a
+ * valid `yyyyMM` or `yyyyMMdd` date throws so callers never silently turn an
+ * explicit invalid expiry into an expiry-less wildcard lookup.
+ */
+export function assertValidIbkrExpiry(raw?: string | null): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const normalized = normalizeIbkrExpiry(trimmed);
+  if (!normalized) {
+    throw new Error(
+      `Invalid IBKR contract expiry "${trimmed}". Expected yyyyMM or yyyyMMdd.`,
+    );
+  }
+  return normalized;
+}

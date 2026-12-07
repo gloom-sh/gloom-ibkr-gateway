@@ -65,7 +65,17 @@ function emit(): void {
 
 function normalizeBrokerContractExpiry(contract: BrokerContractRef): BrokerContractRef {
   if (contract.lastTradeDateOrContractMonth === undefined) return contract;
-  const normalizedExpiry = normalizeIbkrExpiry(contract.lastTradeDateOrContractMonth);
+  const trimmed = contract.lastTradeDateOrContractMonth.trim();
+  if (!trimmed) {
+    const { lastTradeDateOrContractMonth: _empty, ...rest } = contract;
+    return rest;
+  }
+  const normalizedExpiry = normalizeIbkrExpiry(trimmed);
+  if (!normalizedExpiry) {
+    return trimmed === contract.lastTradeDateOrContractMonth
+      ? contract
+      : { ...contract, lastTradeDateOrContractMonth: trimmed };
+  }
   return normalizedExpiry === contract.lastTradeDateOrContractMonth
     ? contract
     : { ...contract, lastTradeDateOrContractMonth: normalizedExpiry };

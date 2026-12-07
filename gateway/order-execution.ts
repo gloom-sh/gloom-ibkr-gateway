@@ -2,7 +2,7 @@ import { EventName, type Contract, type Order, type OrderState } from "@stoqey/i
 import type { BrokerContractRef } from "gloomberb/types/instrument";
 import type { BrokerOrder, BrokerOrderPreview, BrokerOrderRequest } from "gloomberb/types/trading";
 import type { IbkrGatewayConfig } from "gloom-ibkr/gateway-types";
-import { normalizeIbkrContract, normalizeIbkrExpiry } from "./contracts";
+import { assertValidIbkrExpiry, normalizeIbkrContract, normalizeIbkrExpiry } from "./contracts";
 import { buildIbkrOrder } from "./orders";
 
 const ORDER_ACK_TIMEOUT_MS = 10_000;
@@ -156,6 +156,7 @@ export async function previewNativeIbkrOrder(
   config: IbkrGatewayConfig,
   request: BrokerOrderRequest,
 ): Promise<BrokerOrderPreview> {
+  assertValidIbkrExpiry(request.contract.lastTradeDateOrContractMonth);
   await context.connect(config);
   const contract = await context.resolveContract(
     request.contract.localSymbol || request.contract.symbol,
@@ -174,6 +175,7 @@ export async function placeNativeIbkrOrder(
   config: IbkrGatewayConfig,
   request: BrokerOrderRequest,
 ): Promise<BrokerOrder> {
+  assertValidIbkrExpiry(request.contract.lastTradeDateOrContractMonth);
   await context.connect(config);
   const contract = await context.resolveContract(
     request.contract.localSymbol || request.contract.symbol,
@@ -203,6 +205,7 @@ export async function modifyNativeIbkrOrder(
   orderId: number,
   request: BrokerOrderRequest,
 ): Promise<BrokerOrder> {
+  assertValidIbkrExpiry(request.contract.lastTradeDateOrContractMonth);
   await context.connect(config);
   const contract = await context.resolveContract(
     request.contract.localSymbol || request.contract.symbol,

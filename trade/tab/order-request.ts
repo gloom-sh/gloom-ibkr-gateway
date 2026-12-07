@@ -39,6 +39,18 @@ export function buildTradeOrderRequest({
     return null;
   }
 
+  const rawExpiry = ticketState.draft.contract.lastTradeDateOrContractMonth?.trim();
+  const normalizedExpiry = rawExpiry ? normalizeIbkrExpiry(rawExpiry) : undefined;
+  if (rawExpiry && !normalizedExpiry) {
+    setTradeTicketMessage(
+      symbol,
+      undefined,
+      `Invalid IBKR contract expiry "${rawExpiry}". Expected yyyyMM or yyyyMMdd.`,
+      ticker,
+    );
+    return null;
+  }
+
   const request: BrokerOrderRequest = {
     ...ticketState.draft,
     brokerInstanceId: selectedInstance.id,
@@ -48,7 +60,7 @@ export function buildTradeOrderRequest({
       brokerId: "ibkr",
       brokerInstanceId: ticketState.draft.contract.brokerInstanceId ?? selectedInstance.id,
       ...(ticketState.draft.contract.lastTradeDateOrContractMonth !== undefined
-        ? { lastTradeDateOrContractMonth: normalizeIbkrExpiry(ticketState.draft.contract.lastTradeDateOrContractMonth) }
+        ? { lastTradeDateOrContractMonth: normalizedExpiry }
         : {}),
     },
   };

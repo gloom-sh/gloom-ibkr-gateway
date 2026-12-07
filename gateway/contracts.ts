@@ -7,6 +7,7 @@ import {
 } from "@stoqey/ib";
 import type { BrokerContractRef, InstrumentSearchResult } from "gloomberb/types/instrument";
 import {
+  assertValidIbkrExpiry,
   firstNonSmartExchange,
   nonSmartExchange,
   normalizeIbkrExpiry,
@@ -17,6 +18,7 @@ import {
 } from "./routing";
 
 export {
+  assertValidIbkrExpiry,
   firstNonSmartExchange,
   nonSmartExchange,
   normalizeIbkrExpiry,
@@ -131,10 +133,10 @@ export function formatContractDisplayName(detail: ContractDetails, fallbackSymbo
 
 /**
  * Ensures an outgoing IBKR `Contract` carries a valid `yyyyMMdd` or `yyyyMM`
- * expiry (or `undefined`), never a trailing time/zone suffix.
+ * expiry (or `undefined` when absent), rejecting any explicit invalid expiry.
  */
 export function normalizeIbkrContract(contract: Contract): Contract {
-  const normalizedExpiry = normalizeIbkrExpiry(contract.lastTradeDateOrContractMonth);
+  const normalizedExpiry = assertValidIbkrExpiry(contract.lastTradeDateOrContractMonth);
   if (contract.lastTradeDateOrContractMonth === normalizedExpiry) {
     return contract;
   }
@@ -182,7 +184,10 @@ function validExchangesExcludesSmart(validExchanges?: string | null): boolean {
 }
 
 export function toRoutableContract(contract: Contract, validExchanges?: string): Contract {
-  const normalizedContract = normalizeIbkrContract(contract);
+  const normalizedExpiry = normalizeIbkrExpiry(contract.lastTradeDateOrContractMonth);
+  const normalizedContract = contract.lastTradeDateOrContractMonth === normalizedExpiry
+    ? contract
+    : { ...contract, lastTradeDateOrContractMonth: normalizedExpiry };
   const secType = (normalizeIbkrSecType(normalizedContract.secType) as SecType | undefined) ?? normalizedContract.secType;
   const primaryExch = nonSmartExchange(normalizedContract.primaryExch);
   const directExchange = nonSmartExchange(normalizedContract.exchange);
@@ -301,7 +306,7 @@ export function brokerRefToContract(ref: BrokerContractRef): Contract {
     exchange: smart ? "SMART" : (directExchange ?? primaryExch),
     primaryExch: smart ? (primaryExch ?? directExchange) : undefined,
     currency: ref.currency?.trim() || (smart && !ref.conId ? "USD" : undefined),
-    lastTradeDateOrContractMonth: normalizeIbkrExpiry(ref.lastTradeDateOrContractMonth),
+    lastTradeDateOrContractMonth: assertValidIbkrExpiry(ref.lastTradeDateOrContractMonth),
     right: ref.right === "C" ? OptionType.Call : ref.right === "P" ? OptionType.Put : undefined,
     strike,
     multiplier,

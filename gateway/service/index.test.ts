@@ -2390,4 +2390,146 @@ describe("IBKR futures routing, lookup, and search", () => {
     expect(frame[12]).toBe("FDXS 20261218 M");
     expect(frame[13]).toBe("FDXS");
   });
+
+  test("rejects an explicit invalid expiry on a no-conId futures ref before chain resolution and never submits another maturity", async () => {
+    const esJun2026 = makeFutureDetails({
+      conId: 495512570,
+      symbol: "ES",
+      localSymbol: "ESM6",
+      tradingClass: "ES",
+      exchange: "CME",
+      currency: "USD",
+      expiry: "20260619",
+      longName: "E-mini S&P 500",
+      multiplier: 50,
+    });
+    const esSep2026 = makeFutureDetails({
+      conId: 495512571,
+      symbol: "ES",
+      localSymbol: "ESU6",
+      tradingClass: "ES",
+      exchange: "CME",
+      currency: "USD",
+      expiry: "20260918",
+      longName: "E-mini S&P 500",
+      multiplier: 50,
+    });
+    const esDec2026WithSuffix: ContractDetails = {
+      ...esDec2026,
+      contract: {
+        ...esDec2026.contract,
+        lastTradeDateOrContractMonth: "20261218 16:00:00 US/Central",
+      },
+    };
+
+    const invalidRef: BrokerContractRef = {
+      brokerId: "ibkr",
+      symbol: "ES",
+      secType: "FUT",
+      exchange: "CME",
+      currency: "USD",
+      lastTradeDateOrContractMonth: "2026121",
+    };
+    const validSuffixRef: BrokerContractRef = {
+      brokerId: "ibkr",
+      symbol: "ES",
+      secType: "FUT",
+      exchange: "CME",
+      currency: "USD",
+      lastTradeDateOrContractMonth: "20261218 16:00:00 US/Central",
+    };
+
+    // Absent expiry remains undefined; explicit invalid expiry throws.
+    expect(brokerRefToContract({
+      brokerId: "ibkr",
+      symbol: "AAPL",
+      secType: "STK",
+      exchange: "SMART",
+      currency: "USD",
+    }).lastTradeDateOrContractMonth).toBeUndefined();
+    expect(brokerRefToContract({
+      brokerId: "ibkr",
+      symbol: "AAPL",
+      secType: "STK",
+      exchange: "SMART",
+      currency: "USD",
+      lastTradeDateOrContractMonth: "   ",
+    }).lastTradeDateOrContractMonth).toBeUndefined();
+    expect(() => brokerRefToContract(invalidRef)).toThrow(/Invalid IBKR contract expiry "2026121"/);
+    expect(brokerRefToContract(validSuffixRef).lastTradeDateOrContractMonth).toBe("20261218");
+
+    const service = new IbkrGatewayService("ibkr-invalid-expiry");
+    const rawApi = createFakeRawApi();
+    const detailCalls: Contract[] = [];
+    let nextOrderId = 950;
+
+    (service as any).connect = async () => {};
+    (service as any).api = {
+      isConnected: true,
+      api: rawApi,
+      setMarketDataType() {},
+      getContractDetails: async (contract: Contract) => {
+        detailCalls.push(contract);
+        if (contract.secType === SecType.FUT && contract.symbol === "ES") {
+          if (!contract.lastTradeDateOrContractMonth) {
+            // An expiry-less chain query returns multiple maturities with ESM6 first.
+            return [esJun2026, esSep2026, esDec2026WithSuffix];
+          }
+          if (contract.lastTradeDateOrContractMonth === "20261218") {
+            return [esDec2026WithSuffix];
+          }
+        }
+        return [];
+      },
+      getNextValidOrderId: async () => nextOrderId++,
+      getAllOpenOrders: async () => [],
+    };
+
+    const invalidOrderRequest = {
+      accountId: "DU12345",
+      action: "BUY" as const,
+      orderType: "LMT" as const,
+      quantity: 1,
+      limitPrice: 6000,
+      tif: "DAY" as const,
+      contract: invalidRef,
+    };
+
+    await expect(service.previewOrder(gatewayConfig, invalidOrderRequest)).rejects.toThrow(
+      /Invalid IBKR contract expiry "2026121"/,
+    );
+    await expect(service.placeOrder(gatewayConfig, invalidOrderRequest)).rejects.toThrow(
+      /Invalid IBKR contract expiry "2026121"/,
+    );
+    await expect(service.modifyOrder(gatewayConfig, 950, invalidOrderRequest)).rejects.toThrow(
+      /Invalid IBKR contract expiry "2026121"/,
+    );
+
+    expect(detailCalls).toHaveLength(0);
+    expect(rawApi.placedOrders).toHaveLength(0);
+
+    // Valid time/zone suffix on the same no-conId ref still resolves ESZ6 and submits cleanly.
+    const validOrderRequest = {
+      ...invalidOrderRequest,
+      contract: validSuffixRef,
+    };
+    const preview = await service.previewOrder(gatewayConfig, validOrderRequest);
+    const placed = await service.placeOrder(gatewayConfig, validOrderRequest);
+    const modified = await service.modifyOrder(gatewayConfig, placed.orderId, {
+      ...validOrderRequest,
+      quantity: 2,
+    });
+
+    expect(preview.commission).toBe(1.25);
+    expect(placed.orderId).toBe(951);
+    expect(modified.orderId).toBe(951);
+    expect(detailCalls.every((c) => c.lastTradeDateOrContractMonth === "20261218")).toBe(true);
+    expect(rawApi.placedOrders).toHaveLength(3);
+    expect(rawApi.placedOrders.every((r) => (
+      r.contract.conId === 495512572
+      && r.contract.localSymbol === "ESZ6"
+      && r.contract.exchange === "CME"
+      && r.contract.lastTradeDateOrContractMonth === "20261218"
+    ))).toBe(true);
+  });
 });

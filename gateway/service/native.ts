@@ -99,7 +99,7 @@ function instrumentDedupKey(instrument?: BrokerContractRef | null): string {
   return String(
     instrument.conId
     ?? instrument.localSymbol
-    ?? `${instrument.symbol}:${instrument.secType ?? ""}:${instrument.exchange ?? ""}:${normalizeIbkrExpiry(instrument.lastTradeDateOrContractMonth) ?? ""}`,
+    ?? `${instrument.symbol}:${instrument.secType ?? ""}:${instrument.exchange ?? ""}:${normalizeIbkrExpiry(instrument.lastTradeDateOrContractMonth) ?? instrument.lastTradeDateOrContractMonth?.trim() ?? ""}`,
   );
 }
 
