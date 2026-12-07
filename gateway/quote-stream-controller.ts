@@ -3,6 +3,7 @@ import type { QuoteSubscriptionTarget } from "gloomberb/types/data-provider";
 import { debugLog } from "gloomberb/utils";
 import type { BrokerContractRef } from "gloomberb/types/instrument";
 import type { IbkrGatewayConfig } from "gloom-ibkr/gateway-types";
+import { normalizeIbkrContract } from "./contracts";
 import {
   buildQuoteStreamKey,
   normalizeQuoteStreamTarget,
@@ -109,11 +110,11 @@ export class IbkrQuoteStreamController {
     config: IbkrGatewayConfig,
   ): Promise<void> {
     await this.runtime.connect(config);
-    const contract = await withTimeout(
+    const contract = normalizeIbkrContract(await withTimeout(
       this.runtime.resolveContract(target.symbol, target.exchange ?? "", target.context?.instrument ?? null),
       IBKR_DATA_TIMEOUT,
       "resolveContract",
-    );
+    ));
     const details = await withTimeout(this.runtime.getPrimaryContractDetails(contract), IBKR_DATA_TIMEOUT, "getContractDetails");
     const priceDivisor = getIbkrPriceDivisor(contract, details);
     const stream = this.quoteStreams.get(key);

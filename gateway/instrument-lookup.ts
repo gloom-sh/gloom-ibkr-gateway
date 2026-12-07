@@ -11,6 +11,9 @@ import {
   FUTURES_TRADING_CLASS_ALIASES,
   isFuturesLocalSymbol,
   nonSmartExchange,
+  normalizeIbkrContract,
+  normalizeIbkrContractDetails,
+  normalizeIbkrExpiry,
   normalizeIbkrSecType,
   toRoutableContract,
   usesSmartRouting,
@@ -61,9 +64,11 @@ function cacheContractDetails(
   cache: Map<number, ContractDetails> | undefined,
   detail: ContractDetails | undefined,
 ): void {
-  const conId = detail?.contract?.conId;
-  if (cache && typeof conId === "number" && Number.isFinite(conId) && conId > 0) {
-    cache.set(conId, detail!);
+  if (!cache || !detail) return;
+  const normalized = normalizeIbkrContractDetails(detail);
+  const conId = normalized.contract?.conId;
+  if (typeof conId === "number" && Number.isFinite(conId) && conId > 0) {
+    cache.set(conId, normalized);
   }
 }
 
@@ -115,7 +120,7 @@ function buildFutureDetailIdentity(detail: ContractDetails): string {
     (contract.localSymbol ?? "").toUpperCase(),
     (contract.symbol ?? "").toUpperCase(),
     (contract.tradingClass ?? "").toUpperCase(),
-    contract.lastTradeDateOrContractMonth ?? "",
+    normalizeIbkrExpiry(contract.lastTradeDateOrContractMonth) ?? "",
     (contract.exchange ?? "").toUpperCase(),
   ].join("|");
 }
@@ -154,8 +159,8 @@ function selectBoundedFuturesDetails(
   const grouped = sortedClasses.map((classKey) => {
     const items = byClass.get(classKey)!;
     items.sort((left, right) => {
-      const leftExpiry = left.contract.lastTradeDateOrContractMonth?.trim() || "99999999";
-      const rightExpiry = right.contract.lastTradeDateOrContractMonth?.trim() || "99999999";
+      const leftExpiry = normalizeIbkrExpiry(left.contract.lastTradeDateOrContractMonth) ?? "99999999";
+      const rightExpiry = normalizeIbkrExpiry(right.contract.lastTradeDateOrContractMonth) ?? "99999999";
       if (leftExpiry !== rightExpiry) return leftExpiry.localeCompare(rightExpiry);
       const leftLocal = left.contract.localSymbol || left.contract.symbol || "";
       const rightLocal = right.contract.localSymbol || right.contract.symbol || "";
@@ -197,11 +202,11 @@ async function fetchCachedFuturesDetails(
 
   try {
     const details = await withTimeout(
-      context.api.getContractDetails(query),
+      context.api.getContractDetails(normalizeIbkrContract(query)),
       timeoutMs,
       "getFuturesContractDetails",
     );
-    const futures = details.filter(isFutureDetail);
+    const futures = details.filter(isFutureDetail).map(normalizeIbkrContractDetails);
     for (const detail of futures) {
       cacheContractDetails(context.contractDetailsByConId, detail);
     }
@@ -341,7 +346,7 @@ export async function getIbkrContractDetailsByConId(
     if (!details.length) {
       throw new Error(`Unable to resolve contract ${conId}`);
     }
-    const detail = details[0]!;
+    const detail = normalizeIbkrContractDetails(details[0]!);
     cacheContractDetails(cache, detail);
     if (cache && conId > 0) {
       cache.set(conId, detail);
@@ -530,11 +535,11 @@ function normalizeLocalSymbol(value?: string | null): string {
 }
 
 function expiryMatches(requested: string, candidate?: string): boolean {
-  const req = requested.trim();
-  const cand = candidate?.trim() ?? "";
-  if (!cand) return false;
+  const req = normalizeIbkrExpiry(requested);
+  const cand = normalizeIbkrExpiry(candidate);
+  if (!req || !cand) return false;
   if (cand === req) return true;
-  return req.length >= 6 && cand.length >= 6 && (cand.startsWith(req) || req.startsWith(cand));
+  return cand.startsWith(req) || req.startsWith(cand);
 }
 
 function matchesRequestedBrokerRef(
@@ -696,13 +701,14 @@ export async function getIbkrPrimaryContractDetails(
     if (inFlight) return inFlight;
   }
 
+  const normalizedContract = normalizeIbkrContract(contract);
   const inFlightMap = hasConId && contractDetailsByConId ? getInFlightConIdMap(contractDetailsByConId) : undefined;
-  const promise = withTimeout(api.getContractDetails(contract), IBKR_DATA_TIMEOUT, "getContractDetails")
+  const promise = withTimeout(api.getContractDetails(normalizedContract), IBKR_DATA_TIMEOUT, "getContractDetails")
     .then((details) => {
       if (!details.length) {
-        throw new Error(`Unable to resolve contract ${contract.symbol || contract.localSymbol || contract.conId}`);
+        throw new Error(`Unable to resolve contract ${normalizedContract.symbol || normalizedContract.localSymbol || normalizedContract.conId}`);
       }
-      const detail = details[0]!;
+      const detail = normalizeIbkrContractDetails(details[0]!);
       cacheContractDetails(contractDetailsByConId, detail);
       if (hasConId && contractDetailsByConId) {
         contractDetailsByConId.set(conId, detail);
@@ -732,12 +738,13 @@ async function getIbkrDirectContractMatchEntries(
   for (const candidate of buildDirectContractCandidates(trimmed)) {
     try {
       const details = await withTimeout(
-        context.api.getContractDetails(candidate),
+        context.api.getContractDetails(normalizeIbkrContract(candidate)),
         IBKR_DATA_TIMEOUT,
         "getDirectContractDetails",
       );
       if (details.length === 0) continue;
-      for (const detail of details) {
+      for (const rawDetail of details) {
+        const detail = normalizeIbkrContractDetails(rawDetail);
         cacheContractDetails(context.contractDetailsByConId, detail);
         const result = contractDetailsToSearchResult(detail, trimmed, context.instanceId);
         const key = buildInstrumentSearchKey(result);

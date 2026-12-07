@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 import type { TickerRecord } from "gloomberb/types/ticker";
 import type { BrokerContractRef, InstrumentSearchResult } from "gloomberb/types/instrument";
 import type { BrokerOrder, BrokerOrderPreview, BrokerOrderRequest } from "gloomberb/types/trading";
-import { nonSmartExchange, normalizeIbkrSecType, usesSmartRouting } from "../gateway/routing";
+import { nonSmartExchange, normalizeIbkrExpiry, normalizeIbkrSecType, usesSmartRouting } from "../gateway/routing";
 
 export interface TradeTicketState {
   draft: BrokerOrderRequest;
@@ -63,10 +63,30 @@ function emit(): void {
   for (const listener of listeners) listener();
 }
 
+function normalizeBrokerContractExpiry(contract: BrokerContractRef): BrokerContractRef {
+  if (contract.lastTradeDateOrContractMonth === undefined) return contract;
+  const trimmed = contract.lastTradeDateOrContractMonth.trim();
+  if (!trimmed) {
+    const { lastTradeDateOrContractMonth: _empty, ...rest } = contract;
+    return rest;
+  }
+  const normalizedExpiry = normalizeIbkrExpiry(trimmed);
+  if (!normalizedExpiry) {
+    return trimmed === contract.lastTradeDateOrContractMonth
+      ? contract
+      : { ...contract, lastTradeDateOrContractMonth: trimmed };
+  }
+  return normalizedExpiry === contract.lastTradeDateOrContractMonth
+    ? contract
+    : { ...contract, lastTradeDateOrContractMonth: normalizedExpiry };
+}
+
 export function normalizeContract(ticker: TickerRecord): BrokerContractRef {
   const brokerContract = ticker.metadata.broker_contracts?.find((contract) => contract.brokerId === "ibkr")
     ?? ticker.metadata.broker_contracts?.[0];
-  if (brokerContract) return brokerContract;
+  if (brokerContract) {
+    return normalizeBrokerContractExpiry(brokerContract);
+  }
 
   const secType = normalizeIbkrSecType(ticker.metadata.assetCategory) ?? "STK";
   const smart = usesSmartRouting(secType);
@@ -206,16 +226,18 @@ export function setTradeTicketInstrument(
   const secType = normalizeIbkrSecType(result.type) ?? "STK";
   const smart = usesSmartRouting(secType);
   const exchange = nonSmartExchange(result.exchange);
-  const contract = result.brokerContract ?? {
-    brokerId: "ibkr",
-    brokerInstanceId: result.brokerInstanceId,
-    symbol: result.symbol,
-    localSymbol: result.symbol,
-    exchange: exchange ?? (smart ? "SMART" : undefined),
-    primaryExchange: nonSmartExchange(result.primaryExchange),
-    currency: result.currency || (smart ? "USD" : undefined),
-    secType,
-  };
+  const contract = result.brokerContract
+    ? normalizeBrokerContractExpiry(result.brokerContract)
+    : {
+        brokerId: "ibkr",
+        brokerInstanceId: result.brokerInstanceId,
+        symbol: result.symbol,
+        localSymbol: result.symbol,
+        exchange: exchange ?? (smart ? "SMART" : undefined),
+        primaryExchange: nonSmartExchange(result.primaryExchange),
+        currency: result.currency || (smart ? "USD" : undefined),
+        secType,
+      };
 
   updateTicketState(symbol, ticker, (current) => ({
     ...current,
@@ -268,7 +290,7 @@ export function loadOrderIntoDraft(symbol: string, order: BrokerOrder, ticker?: 
       limitPrice: order.limitPrice,
       stopPrice: order.stopPrice,
       tif: order.tif || current.draft.tif,
-      contract: order.contract,
+      contract: normalizeBrokerContractExpiry(order.contract),
     }),
     brokerInstanceId: order.brokerInstanceId ?? order.contract.brokerInstanceId ?? current.brokerInstanceId,
     editingOrderId: order.orderId,

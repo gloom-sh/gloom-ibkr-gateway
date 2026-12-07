@@ -23,6 +23,7 @@ import {
   firstNonSmartExchange,
   formatContractDisplayName,
   nonSmartExchange,
+  normalizeIbkrExpiry,
   toRoutableContract,
   usesSmartRouting,
 } from "./contracts";
@@ -155,6 +156,9 @@ export async function loadIbkrPositions({
         exchange: position.contract.exchange?.trim() || portfolioSnapshot?.contract?.exchange?.trim() || undefined,
         primaryExch: position.contract.primaryExch?.trim() || portfolioSnapshot?.contract?.primaryExch?.trim() || undefined,
         description: position.contract.description?.trim() || portfolioSnapshot?.contract?.description?.trim() || undefined,
+        lastTradeDateOrContractMonth:
+          normalizeIbkrExpiry(position.contract.lastTradeDateOrContractMonth)
+          ?? normalizeIbkrExpiry(portfolioSnapshot?.contract?.lastTradeDateOrContractMonth),
       };
       rawPositions.push({ accountId, position, portfolioSnapshot, mergedContract });
     }

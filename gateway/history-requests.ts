@@ -16,7 +16,7 @@ import {
   IBKR_GENERIC_BAR_SIZE_MAP,
   IBKR_HISTORY_PARAMS,
 } from "./history";
-import { normalizeIbkrSecType } from "./contracts";
+import { normalizeIbkrContract, normalizeIbkrSecType } from "./contracts";
 import { IBKR_DATA_TIMEOUT, withTimeout } from "./timeouts";
 import { getIbkrPriceDivisor } from "./price-normalization";
 
@@ -39,11 +39,11 @@ async function resolveHistoryContract(
   exchange: string,
   instrument: BrokerContractRef | null,
 ) {
-  const contract = await withTimeout(
+  const contract = normalizeIbkrContract(await withTimeout(
     context.resolveContract(ticker, exchange, instrument),
     IBKR_DATA_TIMEOUT,
     "resolveContract",
-  );
+  ));
   const detailsPromise = withTimeout(
     context.getPrimaryContractDetails(contract),
     IBKR_DATA_TIMEOUT,

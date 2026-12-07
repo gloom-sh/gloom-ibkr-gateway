@@ -2,6 +2,7 @@ import type { BrokerInstanceConfig } from "gloomberb/types/config";
 import type { TickerRecord } from "gloomberb/types/ticker";
 import type { BrokerOrderRequest } from "gloomberb/types/trading";
 import { isGatewayConfigured, type IbkrConfig } from "gloom-ibkr/config";
+import { normalizeIbkrExpiry } from "../../gateway/routing";
 import { setTradeTicketMessage, type TradeTicketState } from "../../trading/state";
 import { isLimitOrder, isStopOrder } from "../utils";
 
@@ -38,6 +39,18 @@ export function buildTradeOrderRequest({
     return null;
   }
 
+  const rawExpiry = ticketState.draft.contract.lastTradeDateOrContractMonth?.trim();
+  const normalizedExpiry = rawExpiry ? normalizeIbkrExpiry(rawExpiry) : undefined;
+  if (rawExpiry && !normalizedExpiry) {
+    setTradeTicketMessage(
+      symbol,
+      undefined,
+      `Invalid IBKR contract expiry "${rawExpiry}". Expected yyyyMM or yyyyMMdd.`,
+      ticker,
+    );
+    return null;
+  }
+
   const request: BrokerOrderRequest = {
     ...ticketState.draft,
     brokerInstanceId: selectedInstance.id,
@@ -46,6 +59,9 @@ export function buildTradeOrderRequest({
       ...ticketState.draft.contract,
       brokerId: "ibkr",
       brokerInstanceId: ticketState.draft.contract.brokerInstanceId ?? selectedInstance.id,
+      ...(ticketState.draft.contract.lastTradeDateOrContractMonth !== undefined
+        ? { lastTradeDateOrContractMonth: normalizedExpiry }
+        : {}),
     },
   };
   if (request.quantity <= 0) {

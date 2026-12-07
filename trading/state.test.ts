@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import type { BrokerInstanceConfig } from "gloomberb/types/config";
 import type { TickerRecord } from "gloomberb/types/ticker";
 import type { BrokerOrder } from "gloomberb/types/trading";
+import { normalizeIbkrConfig } from "gloom-ibkr/config";
+import { buildTradeOrderRequest } from "../trade/tab/order-request";
 import {
   clearTradingDraft,
   getTradeTicketState,
@@ -149,5 +152,92 @@ describe("ibkr trading state", () => {
       exchange: "EUREX",
       currency: "EUR",
     });
+  });
+
+  test("strips time/zone suffixes from stored broker contract expiries when building a trade ticket", () => {
+    const fdxsSaved: TickerRecord = {
+      metadata: {
+        ticker: "FDXS 20261218 M",
+        exchange: "EUREX",
+        currency: "EUR",
+        name: "Micro-DAX Futures (Dec 2026)",
+        assetCategory: "FUT",
+        portfolios: [],
+        watchlists: [],
+        positions: [],
+        broker_contracts: [{
+          brokerId: "ibkr",
+          brokerInstanceId: "ibkr-live",
+          conId: 867474049,
+          symbol: "DAX",
+          localSymbol: "FDXS 20261218 M",
+          secType: "FUT",
+          exchange: "EUREX",
+          currency: "EUR",
+          lastTradeDateOrContractMonth: "20261218 13:00:00 MET",
+          multiplier: "1",
+          tradingClass: "FDXS",
+        }],
+        custom: {},
+        tags: [],
+      },
+    };
+
+    expect(normalizeContract(fdxsSaved).lastTradeDateOrContractMonth).toBe("20261218");
+    prefillTradeFromTicker(fdxsSaved, "BUY");
+    expect(getTradeTicketState("FDXS 20261218 M", fdxsSaved).draft.contract.lastTradeDateOrContractMonth).toBe("20261218");
+  });
+
+  test("preserves explicit invalid expiry in ticket state and rejects it when building an order request", () => {
+    const esInvalidExpiry: TickerRecord = {
+      metadata: {
+        ticker: "ES",
+        exchange: "CME",
+        currency: "USD",
+        name: "E-mini S&P 500",
+        assetCategory: "FUT",
+        portfolios: [],
+        watchlists: [],
+        positions: [],
+        broker_contracts: [{
+          brokerId: "ibkr",
+          brokerInstanceId: "ibkr-live",
+          symbol: "ES",
+          secType: "FUT",
+          exchange: "CME",
+          currency: "USD",
+          lastTradeDateOrContractMonth: "2026121",
+        }],
+        custom: {},
+        tags: [],
+      },
+    };
+
+    expect(normalizeContract(esInvalidExpiry).lastTradeDateOrContractMonth).toBe("2026121");
+    prefillTradeFromTicker(esInvalidExpiry, "BUY");
+    const ticketState = getTradeTicketState("ES", esInvalidExpiry);
+    expect(ticketState.draft.contract.lastTradeDateOrContractMonth).toBe("2026121");
+
+    const selectedInstance: BrokerInstanceConfig = {
+      id: "ibkr-live",
+      brokerType: "ibkr",
+      label: "Live",
+      connectionMode: "gateway",
+      config: { connectionMode: "gateway", gateway: { host: "127.0.0.1", port: 4002, clientId: 1 } },
+      enabled: true,
+    };
+    const request = buildTradeOrderRequest({
+      currentAccountId: "DU12345",
+      gatewayRequiredMessage: "Connect Gateway first.",
+      isGatewayMode: true,
+      normalizedConfig: normalizeIbkrConfig(selectedInstance.config),
+      selectedInstance,
+      symbol: "ES",
+      ticketState,
+      ticker: esInvalidExpiry,
+    });
+
+    expect(request).toBeNull();
+    expect(getTradeTicketState("ES", esInvalidExpiry).lastError).toMatch(/Invalid IBKR contract expiry "2026121"/);
   });
 });

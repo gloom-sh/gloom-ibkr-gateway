@@ -3,7 +3,7 @@ import type { TimeRange } from "gloomberb/time-series";
 import type { Quote, PricePoint, TickerFinancials } from "gloomberb/types/financials";
 import type { BrokerContractRef } from "gloomberb/types/instrument";
 import { parseFinStatements, parseReportSnapshot } from "gloom-ibkr/fundamental-parser";
-import { normalizeIbkrSecType } from "./contracts";
+import { normalizeIbkrContract, normalizeIbkrSecType } from "./contracts";
 import { IBKR_DATA_TIMEOUT, withTimeout } from "./timeouts";
 
 export interface IbkrTickerFinancialsContext {
@@ -31,7 +31,7 @@ export async function fetchIbkrFundamentalData(
     // The TWS client types this as `string | undefined`; callers here treat a
     // missing report as null.
     return await withTimeout(
-      api.getFundamentalData(contract, reportType),
+      api.getFundamentalData(normalizeIbkrContract(contract), reportType),
       IBKR_DATA_TIMEOUT,
       `getFundamentalData(${reportType})`,
     ) ?? null;
