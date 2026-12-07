@@ -19,7 +19,7 @@ import {
 } from "gloomberb/broker";
 import type { BrokerConnectionStatus } from "gloomberb/types/broker";
 import type { BrokerContractRef } from "gloomberb/types/instrument";
-import { brokerRefToContract } from "../contracts";
+import { brokerRefToContract, toRoutableContract } from "../contracts";
 import { searchIbkrInstruments } from "../instrument-lookup";
 import {
   ibkrGatewayManager,
@@ -1496,9 +1496,229 @@ describe("IBKR futures routing, lookup, and search", () => {
         }],
         getContractDetails: async () => new Promise<ContractDetails[]>((resolve) => setTimeout(() => resolve([]), 300)),
       } as any,
-      searchExpansionTimeoutMs: 25,
+      searchTimeoutMs: 25,
     }, "Slow Index");
     expect(slowResults.map((row) => row.symbol)).toEqual(["SLOW"]);
+  });
+
+  test("returns ready futures rows within search budget when getMatchingSymbols stalls", async () => {
+    let stallTimer: ReturnType<typeof setTimeout> | undefined;
+    const startedAt = Date.now();
+    try {
+      const results = await searchIbkrInstruments({
+        api: {
+          getMatchingSymbols: () => new Promise((resolve) => {
+            stallTimer = setTimeout(() => resolve([]), 5_000);
+          }),
+          getContractDetails: async (contract: Contract) => {
+            if (contract.secType === SecType.FUT && contract.symbol === "DAX" && contract.tradingClass === "FDXS") {
+              return [fdxsDec2026];
+            }
+            return [];
+          },
+        } as any,
+        searchTimeoutMs: 40,
+      }, "FDXS");
+
+      const elapsedMs = Date.now() - startedAt;
+      expect(elapsedMs).toBeLessThan(400);
+      expect(results.map((row) => row.symbol)).toEqual(["FDXS 20261218 M"]);
+      expect(results[0]?.brokerContract).toMatchObject({
+        conId: 794181939,
+        secType: "FUT",
+        exchange: "EUREX",
+      });
+    } finally {
+      if (stallTimer) clearTimeout(stallTimer);
+    }
+  });
+
+  test("fails closed on a failed typed futures lookup instead of placing an order for a same-symbol ETF", async () => {
+    const service = new IbkrGatewayService("ibkr-fail-closed");
+    const rawApi = createFakeRawApi();
+    const daxEtfDetail = {
+      contract: {
+        conId: 1002,
+        symbol: "DAX",
+        localSymbol: "DAX",
+        secType: SecType.STK,
+        exchange: "SMART",
+        primaryExch: "NASDAQ",
+        currency: "USD",
+      },
+      longName: "Global X DAX Germany ETF",
+      validExchanges: "SMART,NASDAQ",
+    } as ContractDetails;
+
+    (service as any).connect = async () => {};
+    (service as any).api = {
+      isConnected: true,
+      api: rawApi,
+      setMarketDataType() {},
+      getMatchingSymbols: async () => [],
+      getContractDetails: async (contract: Contract) => {
+        // Generic SMART lookup returns the NASDAQ DAX ETF.
+        if (contract.localSymbol === "DAX" && contract.exchange === "SMART") {
+          return [daxEtfDetail];
+        }
+        // Only the exact Dec 2026 FDXS contract resolves by local symbol.
+        if (contract.secType === SecType.FUT && contract.localSymbol === "FDXS 20261218 M" && !contract.symbol) {
+          return [fdxsDec2026];
+        }
+        return [];
+      },
+      getNextValidOrderId: async () => 501,
+      getAllOpenOrders: async () => [],
+    };
+
+    // 1. Failed DAX FUT ref (no conId) must reject, never fall back to the NASDAQ DAX ETF.
+    await expect(service.placeOrder(gatewayConfig, {
+      accountId: "DU12345",
+      action: "BUY",
+      orderType: "MKT",
+      quantity: 1,
+      tif: "DAY",
+      contract: {
+        brokerId: "ibkr",
+        symbol: "DAX",
+        secType: "FUT",
+        exchange: "EUREX",
+        currency: "EUR",
+        lastTradeDateOrContractMonth: "20261218",
+        tradingClass: "FDXS",
+      },
+    })).rejects.toThrow();
+    expect(rawApi.placedOrders).toHaveLength(0);
+
+    // 2. Mismatched expiry/venue on a no-conId local-symbol FUT ref must also fail closed.
+    await expect(service.placeOrder(gatewayConfig, {
+      accountId: "DU12345",
+      action: "BUY",
+      orderType: "MKT",
+      quantity: 1,
+      tif: "DAY",
+      contract: {
+        brokerId: "ibkr",
+        symbol: "FDXS 20261218 M",
+        localSymbol: "FDXS 20261218 M",
+        secType: "FUT",
+        exchange: "EUREX",
+        currency: "EUR",
+        lastTradeDateOrContractMonth: "20260918",
+      },
+    })).rejects.toThrow();
+    expect(rawApi.placedOrders).toHaveLength(0);
+
+    // 3. Matching no-conId FDXS local-symbol FUT ref still resolves and submits on EUREX.
+    const submitted = await service.placeOrder(gatewayConfig, {
+      accountId: "DU12345",
+      action: "BUY",
+      orderType: "MKT",
+      quantity: 1,
+      tif: "DAY",
+      contract: {
+        brokerId: "ibkr",
+        symbol: "FDXS 20261218 M",
+        localSymbol: "FDXS 20261218 M",
+        secType: "FUT",
+        exchange: "EUREX",
+        currency: "EUR",
+        lastTradeDateOrContractMonth: "20261218",
+        tradingClass: "FDXS",
+      },
+    });
+    expect(submitted.orderId).toBe(501);
+    expect(rawApi.placedOrders).toHaveLength(1);
+    expect(rawApi.placedOrders[0]?.contract).toMatchObject({
+      conId: 794181939,
+      symbol: "DAX",
+      secType: SecType.FUT,
+      exchange: "EUREX",
+    });
+  });
+
+  test("preserves direct-venue contracts IBKR resolves when validExchanges excludes SMART", async () => {
+    const directOnlyStock: ContractDetails = {
+      contract: {
+        conId: 888001,
+        symbol: "DIRECT",
+        localSymbol: "DIRECT",
+        secType: SecType.STK,
+        exchange: "IBIS",
+        primaryExch: "IBIS",
+        currency: "EUR",
+      },
+      longName: "Direct Venue AG",
+      validExchanges: "IBIS,GETTEX",
+    } as ContractDetails;
+    const directOnlyOpt: ContractDetails = {
+      contract: {
+        conId: 888002,
+        symbol: "DAX",
+        localSymbol: "ODAX DEC 26 24000 C",
+        secType: SecType.OPT,
+        exchange: "EUREX",
+        primaryExch: "EUREX",
+        currency: "EUR",
+      },
+      longName: "DAX Index Option",
+      validExchanges: "EUREX",
+    } as ContractDetails;
+
+    expect(toRoutableContract(directOnlyStock.contract, directOnlyStock.validExchanges)).toMatchObject({
+      secType: SecType.STK,
+      exchange: "IBIS",
+      primaryExch: "IBIS",
+    });
+    expect(toRoutableContract(directOnlyOpt.contract, directOnlyOpt.validExchanges)).toMatchObject({
+      secType: SecType.OPT,
+      exchange: "EUREX",
+      primaryExch: "EUREX",
+    });
+
+    const service = new IbkrGatewayService("ibkr-direct-only");
+    const snapshotContracts: Contract[] = [];
+    (service as any).connect = async () => {};
+    (service as any).api = {
+      isConnected: true,
+      setMarketDataType() {},
+      getContractDetails: async (contract: Contract) => {
+        if (contract.symbol === "DIRECT") return [directOnlyStock];
+        return [];
+      },
+      getMarketDataSnapshot: async (contract: Contract) => {
+        snapshotContracts.push(contract);
+        if (contract.exchange === "SMART") {
+          throw new Error("No security definition has been found for the request");
+        }
+        return new Map([
+          [IBApiTickType.LAST, { value: 42.5, ingressTm: 1_700_000_000_000 }],
+          [IBApiTickType.CLOSE, { value: 41.0, ingressTm: 1_700_000_000_000 }],
+        ]);
+      },
+    };
+
+    const quote = await service.getQuote("DIRECT", gatewayConfig, "IBIS", {
+      brokerId: "ibkr",
+      symbol: "DIRECT",
+      secType: "STK",
+      exchange: "IBIS",
+      currency: "EUR",
+    });
+
+    expect(snapshotContracts).toHaveLength(1);
+    expect(snapshotContracts[0]).toMatchObject({
+      conId: 888001,
+      symbol: "DIRECT",
+      secType: SecType.STK,
+      exchange: "IBIS",
+    });
+    expect(quote).toMatchObject({
+      symbol: "DIRECT",
+      price: 42.5,
+      exchangeName: "IBIS",
+      routingExchangeName: "IBIS",
+    });
   });
 
   test("resolves futures local symbols with no broker ref without sending SMART", async () => {

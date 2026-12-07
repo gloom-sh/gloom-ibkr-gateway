@@ -10,12 +10,14 @@ import {
   findExactSymbolMatch,
   FUTURES_TRADING_CLASS_ALIASES,
   isFuturesLocalSymbol,
+  nonSmartExchange,
   normalizeIbkrSecType,
   toRoutableContract,
+  usesSmartRouting,
 } from "./contracts";
 import {
   IBKR_DATA_TIMEOUT,
-  IBKR_SEARCH_EXPANSION_TIMEOUT,
+  IBKR_SEARCH_TIMEOUT,
   withTimeout,
 } from "./timeouts";
 
@@ -42,7 +44,12 @@ export interface IbkrInstrumentLookupContext {
   instanceId?: string;
   contractDetailsByConId?: Map<number, ContractDetails>;
   futuresSearchCache?: Map<string, CachedFuturesSearchEntry>;
-  searchExpansionTimeoutMs?: number;
+  searchTimeoutMs?: number;
+}
+
+interface DirectContractMatchEntry {
+  result: InstrumentSearchResult;
+  detail: ContractDetails;
 }
 
 const inFlightConIdLookups = new WeakMap<
@@ -348,20 +355,29 @@ export async function searchIbkrInstruments(
   if (!baseQuery) return [];
 
   const startedAt = Date.now();
-  const expansionBudgetMs = context.searchExpansionTimeoutMs ?? IBKR_SEARCH_EXPANSION_TIMEOUT;
-  const remainingBudget = () => Math.max(0, expansionBudgetMs - (Date.now() - startedAt));
+  const searchBudgetMs = Math.max(1, context.searchTimeoutMs ?? IBKR_SEARCH_TIMEOUT);
+  const remainingBudget = () => Math.max(0, searchBudgetMs - (Date.now() - startedAt));
   const upperBase = baseQuery.toUpperCase();
 
-  const [descriptions, directMatches, directFutures] = await Promise.all([
-    withTimeout(context.api.getMatchingSymbols(baseQuery), IBKR_DATA_TIMEOUT, "getMatchingSymbols")
+  const [descriptions, directMatchEntries, directFutures] = await Promise.all([
+    withTimeout(context.api.getMatchingSymbols(baseQuery), searchBudgetMs, "getMatchingSymbols")
       .catch(() => [] as ContractDescription[]),
     withTimeout(
-      getIbkrDirectContractMatches(context, baseQuery, remainingBudget),
-      Math.max(1, expansionBudgetMs),
+      getIbkrDirectContractMatchEntries(context, baseQuery, remainingBudget),
+      searchBudgetMs,
       "getDirectContractMatches",
-    ).catch(() => [] as InstrumentSearchResult[]),
-    searchDirectFuturesRoot(context, baseQuery, futuresRequested, remainingBudget),
+    ).catch(() => [] as DirectContractMatchEntry[]),
+    withTimeout(
+      searchDirectFuturesRoot(context, baseQuery, futuresRequested, remainingBudget),
+      searchBudgetMs,
+      "searchDirectFuturesRoot",
+    ).catch(() => ({
+      details: [] as ContractDetails[],
+      satisfiedSymbols: new Set<string>(),
+      isTradingClassMatch: false,
+    })),
   ]);
+  const directMatches = directMatchEntries.map((entry) => entry.result);
 
   const collectedFutures: ContractDetails[] = [...directFutures.details];
   const alreadyTriedUnfilteredSymbol = !FUTURES_TRADING_CLASS_ALIASES[upperBase]
@@ -444,6 +460,61 @@ export async function searchIbkrInstruments(
   return [...merged.values()];
 }
 
+function expiryMatches(requested: string, candidate?: string): boolean {
+  const req = requested.trim();
+  const cand = candidate?.trim() ?? "";
+  if (!cand) return false;
+  if (cand === req) return true;
+  return req.length >= 6 && cand.length >= 6 && (cand.startsWith(req) || req.startsWith(cand));
+}
+
+function matchesRequestedBrokerRef(
+  requested: BrokerContractRef,
+  candidate: BrokerContractRef,
+): boolean {
+  const requestedSecType = normalizeIbkrSecType(requested.secType);
+  const candidateSecType = normalizeIbkrSecType(candidate.secType);
+  if (requestedSecType && candidateSecType !== requestedSecType) {
+    return false;
+  }
+
+  const requestedExpiry = requested.lastTradeDateOrContractMonth?.trim();
+  if (requestedExpiry && !expiryMatches(requestedExpiry, candidate.lastTradeDateOrContractMonth)) {
+    return false;
+  }
+
+  const requestedTradingClass = requested.tradingClass?.trim().toUpperCase();
+  if (requestedTradingClass) {
+    const candidateTradingClass = candidate.tradingClass?.trim().toUpperCase();
+    if (candidateTradingClass !== requestedTradingClass) return false;
+  }
+
+  const requestedVenue = (nonSmartExchange(requested.exchange) ?? nonSmartExchange(requested.primaryExchange))?.toUpperCase();
+  if (requestedVenue) {
+    const candidateExchange = nonSmartExchange(candidate.exchange)?.toUpperCase();
+    const candidatePrimary = nonSmartExchange(candidate.primaryExchange)?.toUpperCase();
+    if (candidateExchange !== requestedVenue && candidatePrimary !== requestedVenue) {
+      return false;
+    }
+  }
+
+  const requestedCurrency = requested.currency?.trim().toUpperCase();
+  if (requestedCurrency) {
+    const candidateCurrency = candidate.currency?.trim().toUpperCase();
+    if (candidateCurrency !== requestedCurrency) return false;
+  }
+
+  if (requested.right && candidate.right !== requested.right) {
+    return false;
+  }
+
+  if (requested.strike != null && Number.isFinite(requested.strike) && requested.strike > 0) {
+    if (candidate.strike !== requested.strike) return false;
+  }
+
+  return true;
+}
+
 async function resolveRoutableBrokerRef(
   context: IbkrInstrumentLookupContext,
   ref: BrokerContractRef,
@@ -465,17 +536,22 @@ async function resolveRoutableBrokerRef(
     );
     return toRoutableContract(detail.contract, detail.validExchanges);
   } catch (error) {
-    const lookupQuery = ref.localSymbol || ref.symbol;
-    if (lookupQuery) {
-      const directMatches = await withTimeout(
-        getIbkrDirectContractMatches(context, lookupQuery),
+    const lookupQuery = (ref.localSymbol || ref.symbol || "").trim();
+    if (lookupQuery && (usesSmartRouting(ref.secType) || isFuturesLocalSymbol(lookupQuery))) {
+      const directEntries = await withTimeout(
+        getIbkrDirectContractMatchEntries(context, lookupQuery),
         IBKR_DATA_TIMEOUT,
         "getDirectContractMatches",
       );
-      const direct = findExactSymbolMatch(directMatches, lookupQuery)
-        ?? (isFuturesLocalSymbol(lookupQuery) && directMatches.length === 1 ? directMatches[0] : undefined);
-      if (direct?.brokerContract) {
-        return resolveRoutableBrokerRef(context, direct.brokerContract);
+      const matching = directEntries.filter(({ result }) => {
+        if (!result.brokerContract) return false;
+        if (!matchesRequestedBrokerRef(ref, result.brokerContract)) return false;
+        return findExactSymbolMatch([result], lookupQuery) != null
+          || (isFuturesLocalSymbol(lookupQuery) && directEntries.length === 1);
+      });
+      if (matching.length === 1) {
+        const { detail } = matching[0]!;
+        return toRoutableContract(detail.contract, detail.validExchanges);
       }
     }
     throw error;
@@ -492,15 +568,22 @@ export async function resolveIbkrContract(
     return resolveRoutableBrokerRef(context, instrument);
   }
 
-  const directMatches = await withTimeout(
-    getIbkrDirectContractMatches(context, ticker),
+  const directEntries = await withTimeout(
+    getIbkrDirectContractMatchEntries(context, ticker),
     IBKR_DATA_TIMEOUT,
     "getDirectContractMatches",
   );
-  const direct = findExactSymbolMatch(directMatches, ticker)
-    ?? (isFuturesLocalSymbol(ticker) && directMatches.length === 1 ? directMatches[0] : undefined);
-  if (direct?.brokerContract) {
-    return resolveRoutableBrokerRef(context, direct.brokerContract);
+  const directResults = directEntries.map((entry) => entry.result);
+  const matchedDirectResult = findExactSymbolMatch(directResults, ticker)
+    ?? (isFuturesLocalSymbol(ticker) && directResults.length === 1 ? directResults[0] : undefined);
+  const matchedDirectEntry = matchedDirectResult
+    ? directEntries.find((entry) => entry.result === matchedDirectResult)
+    : undefined;
+  if (matchedDirectEntry) {
+    return toRoutableContract(
+      matchedDirectEntry.detail.contract,
+      matchedDirectEntry.detail.validExchanges,
+    );
   }
 
   const symbolResults = (await withTimeout(context.api.getMatchingSymbols(ticker), IBKR_DATA_TIMEOUT, "getMatchingSymbols"))
@@ -557,16 +640,16 @@ export async function getIbkrPrimaryContractDetails(
   return promise;
 }
 
-async function getIbkrDirectContractMatches(
+async function getIbkrDirectContractMatchEntries(
   context: IbkrInstrumentLookupContext,
   query: string,
   getRemainingBudget?: () => number,
-): Promise<InstrumentSearchResult[]> {
+): Promise<DirectContractMatchEntry[]> {
   const trimmed = query.trim();
   if (!trimmed || typeof context.api.getContractDetails !== "function") return [];
 
   const seen = new Set<string>();
-  const results: InstrumentSearchResult[] = [];
+  const entries: DirectContractMatchEntry[] = [];
 
   for (const candidate of buildDirectContractCandidates(trimmed)) {
     const timeoutMs = getRemainingBudget ? getRemainingBudget() : IBKR_DATA_TIMEOUT;
@@ -584,13 +667,13 @@ async function getIbkrDirectContractMatches(
         const key = buildInstrumentSearchKey(result);
         if (seen.has(key)) continue;
         seen.add(key);
-        results.push(result);
+        entries.push({ result, detail });
       }
-      if (results.length > 0) break;
+      if (entries.length > 0) break;
     } catch {
       // Ignore exact-match lookup failures and try the next candidate.
     }
   }
 
-  return results;
+  return entries;
 }

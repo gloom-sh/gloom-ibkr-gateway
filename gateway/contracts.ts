@@ -121,26 +121,72 @@ export function formatContractDisplayName(detail: ContractDetails, fallbackSymbo
   return baseName;
 }
 
+function validExchangesExcludesSmart(validExchanges?: string | null): boolean {
+  const venues = validExchanges
+    ?.split(",")
+    .map((entry) => entry.trim().toUpperCase())
+    .filter(Boolean);
+  return !!venues && venues.length > 0 && !venues.includes("SMART");
+}
+
 export function toRoutableContract(contract: Contract, validExchanges?: string): Contract {
   const secType = (normalizeIbkrSecType(contract.secType) as SecType | undefined) ?? contract.secType;
   const primaryExch = nonSmartExchange(contract.primaryExch);
   const directExchange = nonSmartExchange(contract.exchange);
   const validExchange = firstNonSmartExchange(validExchanges);
 
-  if (usesSmartRouting(secType)) {
+  if (!usesSmartRouting(secType)) {
     return {
       ...contract,
       secType,
-      exchange: "SMART",
-      primaryExch: primaryExch ?? directExchange,
+      exchange: directExchange ?? primaryExch ?? validExchange,
+      primaryExch: undefined,
+    };
+  }
+
+  // Keep the route IBKR already resolved for SMART-eligible secTypes (for
+  // example direct-venue-only listings whose validExchanges exclude SMART).
+  const rawExchange = contract.exchange?.trim();
+  const excludesSmart = validExchangesExcludesSmart(validExchanges);
+  if (rawExchange) {
+    if (rawExchange.toUpperCase() === "SMART") {
+      if (excludesSmart) {
+        return {
+          ...contract,
+          secType,
+          exchange: primaryExch ?? validExchange ?? rawExchange,
+          primaryExch,
+        };
+      }
+      return {
+        ...contract,
+        secType,
+        exchange: "SMART",
+        primaryExch,
+      };
+    }
+    return {
+      ...contract,
+      secType,
+      exchange: rawExchange,
+      primaryExch,
+    };
+  }
+
+  if (excludesSmart) {
+    return {
+      ...contract,
+      secType,
+      exchange: primaryExch ?? validExchange,
+      primaryExch,
     };
   }
 
   return {
     ...contract,
     secType,
-    exchange: directExchange ?? primaryExch ?? validExchange,
-    primaryExch: undefined,
+    exchange: "SMART",
+    primaryExch,
   };
 }
 
