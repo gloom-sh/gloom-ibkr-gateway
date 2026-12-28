@@ -1,6 +1,7 @@
 import type { TimeRange } from "gloomberb/time-series";
 import type { ChartResolutionSupport, ManualChartResolution } from "gloomberb/time-series";
 import { getBrokerRemoteClient } from "gloomberb/broker";
+import { getCapabilityStreamClient } from "gloomberb/capabilities";
 import type { BrokerPosition } from "gloomberb/types/broker";
 import type { QuoteSubscriptionTarget } from "gloomberb/types/data-provider";
 import type { Quote, PricePoint, TickerFinancials } from "gloomberb/types/financials";
@@ -17,6 +18,7 @@ import type {
   IbkrSnapshot,
   ResolvedIbkrGatewayConnection,
 } from "gloom-ibkr/gateway-types";
+import { DEPTH_CAPABILITY, DEPTH_OPERATION, emptyDepth, type DepthRequest, type DepthSnapshot } from "../depth";
 
 /** What `index.tsx` hands over: the module that owns the socket. */
 export type NativeGatewayModule = {
@@ -362,6 +364,42 @@ class IbkrGatewayServiceFacade {
     return () => {
       disposed = true;
       nativeDispose?.();
+    };
+  }
+
+  /**
+   * Streams one contract's order book. The host's broker client has no depth
+   * call, so the desktop view asks for this plugin's own capability in the Bun
+   * process (`gateway/depth-capability.ts`); the terminal holds the socket itself.
+   */
+  subscribeDepth(config: IbkrGatewayConfig, conId: number, onDepth: (snapshot: DepthSnapshot) => void): () => void {
+    let stop: (() => void) | null = null;
+    let disposed = false;
+    const receive = (snapshot: DepthSnapshot) => {
+      if (!disposed) onDepth(snapshot);
+    };
+    const fail = (error: unknown) => receive(emptyDepth("error", {
+      title: "Order book unavailable.",
+      detail: error instanceof Error ? error.message : String(error),
+    }));
+
+    const client = getCapabilityStreamClient();
+    if (client) {
+      stop = client.subscribe({
+        capabilityId: DEPTH_CAPABILITY,
+        operationId: DEPTH_OPERATION,
+        payload: { instanceId: this.instanceId, conId } satisfies DepthRequest,
+        onEvent: (event) => receive(event as DepthSnapshot),
+        onError: fail,
+      });
+    } else {
+      void getNativeService(this.instanceId).then((service) => {
+        if (!disposed) stop = service.subscribeDepth(config, conId, receive);
+      }).catch(fail);
+    }
+    return () => {
+      disposed = true;
+      stop?.();
     };
   }
 

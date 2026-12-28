@@ -18,6 +18,8 @@ import type { BrokerAccount } from "gloomberb/types/trading";
 import { formatCurrency } from "gloomberb/utils";
 import { formatMarketPrice, formatMarketQuantity } from "gloomberb/market-data";
 import type { IbkrSnapshot } from "gloom-ibkr/gateway-types";
+import { describeDepthContract } from "../gateway/depth";
+import { DepthLadder, type DepthTab } from "./depth";
 
 export type OpenOrder = IbkrSnapshot["openOrders"][number];
 type Execution = IbkrSnapshot["executions"][number];
@@ -33,11 +35,12 @@ export interface OrderNote {
   tone: "warning" | "negative";
 }
 
-export type TradingConsoleTab = "orders" | "executions";
+export type TradingConsoleTab = "orders" | "executions" | "depth";
 
 export const TRADING_CONSOLE_TABS: { label: string; value: TradingConsoleTab }[] = [
   { label: "Open Orders", value: "orders" },
   { label: "Executions", value: "executions" },
+  { label: "Depth", value: "depth" },
 ];
 
 const OPEN_ORDER_COLUMNS: DataTableColumn[] = [
@@ -146,6 +149,7 @@ function renderExecutionCell(execution: Execution, column: DataTableColumn): Dat
 }
 
 export function TradingPaneView({
+  depth,
   emptyTitle,
   filters,
   gatewaySnapshot,
@@ -163,6 +167,7 @@ export function TradingPaneView({
   width,
   focused = false,
 }: {
+  depth: DepthTab;
   /** Set when there is no Gateway profile to show; replaces the whole body. */
   emptyTitle?: string;
   filters: QueryBarFilter[];
@@ -215,7 +220,14 @@ export function TradingPaneView({
           dense
         />
       )}
-      {tab === "orders" ? (
+      {tab === "depth" ? (
+        <DepthLadder
+          depth={depth}
+          header={<QueryBar width={width} filters={filters} meta={depth.contract ? describeDepthContract(depth.contract) : undefined} />}
+          width={width}
+          height={tableHeight}
+        />
+      ) : tab === "orders" ? (
         <DataTableView<OpenOrder>
           focused={focused}
           rootWidth={width}
