@@ -18,7 +18,6 @@ import type { BrokerAccount } from "gloomberb/types/trading";
 import { formatCurrency } from "gloomberb/utils";
 import { formatMarketPrice, formatMarketQuantity } from "gloomberb/market-data";
 import type { IbkrSnapshot } from "gloom-ibkr/gateway-types";
-import { describeDepthContract } from "../gateway/depth";
 import { DepthLadder, type DepthTab } from "./depth";
 
 export type OpenOrder = IbkrSnapshot["openOrders"][number];
@@ -223,7 +222,7 @@ export function TradingPaneView({
       {tab === "depth" ? (
         <DepthLadder
           depth={depth}
-          header={<QueryBar width={width} filters={filters} meta={depth.contract ? describeDepthContract(depth.contract) : undefined} />}
+          filters={filters}
           width={width}
           height={tableHeight}
         />

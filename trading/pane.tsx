@@ -421,11 +421,21 @@ export function TradingPane({ focused, width, height }: PaneProps) {
         if (!depthTab) chooseAccount().catch(() => {});
         break;
       case "s":
-        if (depthTab) depth.choose();
+        if (!depthTab) break;
+        // It can open a search, which would take this key as its first letter.
+        event.preventDefault?.();
+        depth.choose();
         break;
-      case "m":
       case "return":
       case "enter":
+        if (depthTab) {
+          event.preventDefault?.();
+          depth.pressButton();
+          break;
+        }
+        if (ordersTab) openSelectedOrder();
+        break;
+      case "m":
         if (ordersTab) openSelectedOrder();
         break;
       case "c":

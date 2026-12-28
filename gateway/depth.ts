@@ -138,12 +138,17 @@ export function depthContractsFromSearch(results: readonly InstrumentSearchResul
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-/** `E-mini S&P 500 · exp 19 Mar 2027 · CME · USD` */
-export function describeDepthContract({ name, expiry, exchange, currency }: DepthContract): string {
+/** What tells one contract from the next under the same symbol: its expiry, exchange and currency. */
+export function depthContractTerms({ expiry, exchange, currency }: DepthContract): string {
   const month = expiry ? MONTHS[Number(expiry.slice(4, 6)) - 1] : undefined;
   const day = expiry?.slice(6);
   const expires = month && (day ? `${Number(day)} ${month} ${expiry!.slice(0, 4)}` : `${month} '${expiry!.slice(2, 4)}`);
-  return [name, expires && `exp ${expires}`, exchange, currency].filter(Boolean).join(" · ");
+  return [expires && `exp ${expires}`, exchange, currency].filter(Boolean).join(" · ");
+}
+
+/** `E-mini S&P 500 · exp 19 Mar 2027 · CME · USD` */
+export function describeDepthContract(contract: DepthContract): string {
+  return [contract.name, depthContractTerms(contract)].filter(Boolean).join(" · ");
 }
 
 export interface DepthRequest {

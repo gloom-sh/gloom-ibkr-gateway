@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Button,
   DataTableView,
   type DataTableBodyStatus,
   type DataTableCell,
   type DataTableColumn,
+  QueryBar,
+  type QueryBarFilter,
   type QueryBarSelectFilter,
   type SelectControl,
 } from "gloomberb/components";
@@ -16,6 +18,7 @@ import { Box, Text } from "gloomberb/ui";
 import { ChoiceDialog, InputDialog } from "gloom-ibkr/dialogs";
 import type { IbkrGatewayConfig } from "gloom-ibkr/gateway-types";
 import {
+  depthContractTerms,
   depthContractsFromSearch,
   describeDepthContract,
   type DepthContract,
@@ -37,6 +40,8 @@ export interface DepthTab {
   filter: QueryBarSelectFilter;
   choose: () => void;
   retry: () => void;
+  /** Enter: the button the body shows when there is no book, and nothing while there is one. */
+  pressButton: () => void;
 }
 
 /** The Depth tab's contract and its book. The book is only asked for while the tab is on screen. */
@@ -111,9 +116,16 @@ export function useDepthTab({ active, gateway, instanceId, service }: {
     if (next) select(next);
   }, [dialog, gateway, select, service]);
 
+  const snapshot = book && book.key === key ? book.snapshot : null;
+  const choose = () => {
+    if (contracts.length > 0) control.current?.open();
+    else void find();
+  };
+  const retry = () => setAttempt((current) => current + 1);
+
   return {
     contract,
-    snapshot: book && book.key === key ? book.snapshot : null,
+    snapshot,
     filter: {
       id: "contract",
       label: "Contract",
@@ -130,11 +142,12 @@ export function useDepthTab({ active, gateway, instanceId, service }: {
       },
       controlRef: control,
     },
-    choose: () => {
-      if (contracts.length > 0) control.current?.open();
-      else void find();
+    choose,
+    retry,
+    pressButton: () => {
+      if (!contract) choose();
+      else if (snapshot?.state === "error") retry();
     },
-    retry: () => setAttempt((current) => current + 1),
   };
 }
 
@@ -144,12 +157,18 @@ interface LadderRow {
   level: DepthLevel | null;
 }
 
-const PRICE_COLUMNS: DataTableColumn[] = [
-  { id: "price", label: "PRICE", width: 12, align: "right" },
-  { id: "size", label: "SIZE", width: 9, align: "right" },
-  { id: "total", label: "TOTAL", width: 10, align: "right", title: "Size from the best price to this row" },
-];
-const VENUE_COLUMN: DataTableColumn = { id: "venue", label: "VENUE", width: 9, align: "left" };
+/** Below this the query bar has no room for the contract's terms, so they take a row of their own. */
+const TERMS_IN_BAR_MIN_WIDTH = 72;
+
+function ladderColumns(width: number, hasVenues: boolean): DataTableColumn[] {
+  const [price, size, total, venue] = width < 48 ? [11, 7, 8, 8] : [12, 9, 10, 9];
+  return [
+    { id: "price", label: "PRICE", width: price!, align: "right" },
+    { id: "size", label: "SIZE", width: size!, align: "right" },
+    { id: "total", label: "TOTAL", width: total!, align: "right", title: "Size from the best price to this row" },
+    ...(hasVenues ? [{ id: "venue", label: "VENUE", width: venue!, align: "left" } satisfies DataTableColumn] : []),
+  ];
+}
 
 /** Decimals a price is written with, so none on the ladder is rounded. */
 function decimals(value: number): number {
@@ -181,15 +200,17 @@ function bodyStatus({ contract, snapshot, choose, retry }: DepthTab): DataTableB
  * Asks above, bids below, the spread between them. It only shows the book:
  * no row can be picked and nothing on it reaches an order.
  */
-export function DepthLadder({ depth, header, width, height }: {
+export function DepthLadder({ depth, filters, width, height }: {
   depth: DepthTab;
-  header: ReactNode;
+  filters: QueryBarFilter[];
   width: number;
   height: number;
 }) {
   const { contract, snapshot } = depth;
+  const terms = contract ? depthContractTerms(contract) : undefined;
+  const termsRow = terms && width < TERMS_IN_BAR_MIN_WIDTH ? 1 : 0;
   // The query bar, the column header and the spread take a row each.
-  const perSide = Math.max(1, Math.floor((height - 3) / 2));
+  const perSide = Math.max(1, Math.floor((height - 3 - termsRow) / 2));
   const { rows, max, digits, hasVenues } = useMemo(() => {
     const asks = snapshot?.asks.slice(0, perSide) ?? [];
     const bids = snapshot?.bids.slice(0, perSide) ?? [];
@@ -207,26 +228,27 @@ export function DepthLadder({ depth, header, width, height }: {
   }, [snapshot, perSide]);
 
   const spread = snapshot?.asks[0] && snapshot.bids[0] ? snapshot.asks[0].price - snapshot.bids[0].price : null;
-  const price = (value: number) => formatMarketPrice(value, { contractSecType: contract?.secType, fixedFractionDigits: digits, maxWidth: 12 });
-  const quantity = (value: number) => formatMarketQuantity(value, { contractSecType: contract?.secType, maxWidth: 9 });
+  const columns = useMemo(() => ladderColumns(width, hasVenues), [width, hasVenues]);
+  const price = (value: number, maxWidth: number) => formatMarketPrice(value, { contractSecType: contract?.secType, fixedFractionDigits: digits, maxWidth });
+  const quantity = (value: number, maxWidth: number) => formatMarketQuantity(value, { contractSecType: contract?.secType, maxWidth });
 
   const renderCell = ({ side, level }: LadderRow, column: DataTableColumn): DataTableCell => {
     if (!level) {
       if (column.id === "price") return { text: "Spread", color: colors.textDim };
       return column.id === "size" && spread != null
-        ? { text: price(spread), value: spread, color: colors.textDim }
+        ? { text: price(spread, column.width), value: spread, color: colors.textDim }
         : { text: "" };
     }
     const tone = side === "bid" ? colors.positive : colors.negative;
     switch (column.id) {
       case "price":
-        return { text: price(level.price), value: level.price, color: tone };
+        return { text: price(level.price, column.width), value: level.price, color: tone };
       case "size":
-        return { text: quantity(level.size), value: level.size, color: colors.text };
+        return { text: quantity(level.size, column.width), value: level.size, color: colors.text };
       case "venue":
         return { text: level.venue ?? "", color: colors.textDim };
       default: {
-        const text = quantity(level.total);
+        const text = quantity(level.total, column.width);
         return {
           text,
           value: level.total,
@@ -253,9 +275,18 @@ export function DepthLadder({ depth, header, width, height }: {
     <DataTableView<LadderRow>
       rootWidth={width}
       rootHeight={height}
-      rootBefore={header}
+      rootBefore={(
+        <>
+          <QueryBar width={width} filters={filters} meta={termsRow ? undefined : terms} />
+          {termsRow ? (
+            <Box height={1} paddingX={1} flexShrink={0}>
+              <Text fg={colors.textMuted} wrapMode="none" truncate>{terms}</Text>
+            </Box>
+          ) : null}
+        </>
+      )}
       status={bodyStatus(depth)}
-      columns={hasVenues ? [...PRICE_COLUMNS, VENUE_COLUMN] : PRICE_COLUMNS}
+      columns={columns}
       items={rows}
       sortColumnId={null}
       sortDirection="asc"
