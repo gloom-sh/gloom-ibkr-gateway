@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { CapabilityRegistry, setCapabilityStreamClient, type CapabilityStreamSubscription } from "gloomberb/capabilities";
 import { createDefaultConfig } from "gloomberb/types/config";
 import type { InstrumentSearchResult } from "gloomberb/types/instrument";
+import type { BrokerOrderRequest } from "gloomberb/types/trading";
 import { DEPTH_CAPABILITY, DEPTH_OPERATION, depthContractsFromSearch, describeDepthContract, type DepthSnapshot } from "./depth";
 import { createDepthCapability } from "./depth-capability";
 import { ibkrGatewayManager, setNativeIbkrGatewayModuleLoader } from "./service";
@@ -143,6 +144,76 @@ test("a missing depth permission stays on the book, and asking again can succeed
   tws.depth(second.id, 0, INSERT, BID, 6012.25, 41);
   await retried.reaches((snapshot) => snapshot.state === "live", "the retried book");
 });
+
+/**
+ * TWS puts an order's id where a request's id goes in an error. A new account's
+ * order ids start at 1, as `IBApiNext`'s request ids do, so the first twenty
+ * cover any id a book would take from either.
+ */
+const LOW_ORDER_IDS = Array.from({ length: 20 }, (_, index) => index + 1);
+
+test("an order error reaches the profile's status and leaves the book alone, while it is open and after", async () => {
+  const book = await watch(AAPL.conId);
+  const request = await nextRequest(1);
+  await until(() => ibkrGatewayManager.getSnapshot(INSTANCE_ID).accounts.length > 0, "the connected profile");
+  const heard = new Set<string | undefined>();
+  const unsubscribe = ibkrGatewayManager.subscribe(INSTANCE_ID, () => {
+    const { lastError, status } = ibkrGatewayManager.getSnapshot(INSTANCE_ID);
+    if (status.message === lastError) heard.add(lastError);
+  });
+  const unheard = (text: (id: number) => string) => LOW_ORDER_IDS.filter((id) => !heard.has(text(id)));
+  tws.venueDepth(request.id, 0, "ARCA", INSERT, BID, 229.9, 100);
+  await book.reaches((snapshot) => snapshot.state === "live", "the book");
+
+  const rejected = (id: number) => `Order ${id} rejected - reason: insufficient funds`;
+  for (const id of LOW_ORDER_IDS) tws.error(id, 201, rejected(id));
+  tws.venueDepth(request.id, 0, "ARCA", UPDATE, BID, 229.9, 700);
+  await Bun.sleep(300);
+  expect(unheard(rejected)).toEqual([]);
+  expect(book.last()).toMatchObject({ state: "live", bids: [{ price: 229.9, size: 700 }] });
+
+  book.stop();
+  await until(() => tws.cancelledDepth().includes(request.id), "the cancelled book");
+  const cancelled = (id: number) => `Order ${id} canceled - reason:`;
+  for (const id of LOW_ORDER_IDS) tws.error(id, 202, cancelled(id));
+  await Bun.sleep(300);
+  expect(unheard(cancelled)).toEqual([]);
+
+  // The cancelled book's own late error is still not the profile's.
+  tws.error(request.id, 310, "Can't find the subscribed market depth with tickerId");
+  await Bun.sleep(100);
+  expect(ibkrGatewayManager.getSnapshot(INSTANCE_ID).lastError).toBe(cancelled(LOW_ORDER_IDS.at(-1)!));
+  unsubscribe();
+});
+
+test("a refused book does not fail an order that is waiting for TWS", async () => {
+  const book = await watch(AAPL.conId);
+  const request = await nextRequest(1);
+  await until(() => ibkrGatewayManager.getSnapshot(INSTANCE_ID).accounts.length > 0, "the connected profile");
+
+  const service = ibkrGatewayManager.getService(INSTANCE_ID);
+  const outcomes = new Map<number, string>();
+  for (const id of LOW_ORDER_IDS) {
+    void service.placeOrder({ ...GATEWAY, port: tws.port }, {
+      accountId: "DU000000", action: "BUY", orderType: "LMT", quantity: 1, limitPrice: 1, tif: "DAY",
+      contract: { brokerId: "ibkr", conId: AAPL.conId, symbol: "AAPL", secType: "STK", exchange: "SMART", currency: "USD" },
+    } as BrokerOrderRequest).then((order) => outcomes.set(id, `placed ${order.orderId}`), (error) => outcomes.set(id, error.message));
+    await until(() => tws.sent(REQUEST.placeOrder).length === id, `order ${id}`);
+  }
+  expect(tws.sent(REQUEST.placeOrder).map((message) => Number(message[1]))).toEqual(LOW_ORDER_IDS);
+
+  tws.error(request.id, 354, "Requested market data is not subscribed.");
+  await book.reaches((snapshot) => snapshot.state === "error", "the refusal");
+  expect([...outcomes]).toEqual([]);
+
+  // Each order still hears its own answer.
+  tws.error(1, 201, "Order rejected - reason: insufficient funds");
+  await until(() => outcomes.size === 1, "the rejected order");
+  for (const id of LOW_ORDER_IDS.slice(1)) tws.acknowledge(id);
+  await until(() => outcomes.size === LOW_ORDER_IDS.length, "the placed orders");
+  expect(outcomes.get(1)).toBe("Order rejected - reason: insufficient funds");
+  expect(LOW_ORDER_IDS.slice(1).filter((id) => outcomes.get(id) !== `placed ${id}`)).toEqual([]);
+}, 15_000);
 
 test("empties the book when the connection drops and asks again when it returns", async () => {
   const book = await watch(ES_JUN.conId);

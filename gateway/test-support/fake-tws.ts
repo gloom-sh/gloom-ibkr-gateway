@@ -9,6 +9,7 @@ export const REQUEST = {
   cancelOrder: "4",
   openOrders: "5",
   executions: "7",
+  orderIds: "8",
   contractData: "9",
   depth: "10",
   cancelDepth: "11",
@@ -60,6 +61,8 @@ export const BID = 1;
 export class FakeTws {
   /** Every message the client sent, as its fields. */
   readonly messages: string[][] = [];
+  /** What TWS offers for the next order. It counts up from 1 on a new account. */
+  nextOrderId = 1;
   private readonly sockets = new Set<Socket>();
 
   private constructor(private readonly server: Server, private readonly contracts: readonly FakeContract[]) {}
@@ -106,7 +109,12 @@ export class FakeTws {
     this.send(13, 1, id, position, venue, operation, side, price, size, 1);
   }
 
-  /** An error for one request, or a notice about the session with id -1. */
+  /** `orderStatus`: TWS has the order. */
+  acknowledge(orderId: number): void {
+    this.send(3, orderId, "Submitted", 0, 1, 0, 0, 0, 0, 0, "", 0);
+  }
+
+  /** An error for one request or one order, which share this field, or a notice about the session with id -1. */
   error(id: number, code: number, message: string): void {
     this.send(4, 2, id, code, message, "");
   }
@@ -154,8 +162,14 @@ export class FakeTws {
     const reply = (...message: unknown[]) => write(socket, message);
     switch (fields[0]) {
       case REQUEST.startApi:
-        reply(9, 1, 1);
+        reply(9, 1, this.nextOrderId);
         reply(15, 1, "DU000000");
+        break;
+      case REQUEST.orderIds:
+        reply(9, 1, this.nextOrderId);
+        break;
+      case REQUEST.placeOrder:
+        this.nextOrderId = Math.max(this.nextOrderId, Number(fields[1]) + 1);
         break;
       case REQUEST.managedAccounts:
         reply(15, 1, "DU000000");

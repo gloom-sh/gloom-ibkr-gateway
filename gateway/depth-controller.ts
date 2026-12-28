@@ -50,6 +50,15 @@ interface AttachedApi {
 const FRAME_MS = 100;
 const QUIET_MS = 8_000;
 
+/**
+ * Books number their requests from here up. TWS reports an order's error with
+ * the order id where a request's id goes, and order ids count up from 1 on a
+ * new account, as `IBApiNext`'s own request ids do. An id from either range
+ * could name an order too. These sit at the top of TWS's 32-bit ids, above
+ * order ids made from a clock in seconds, with 47 million to go.
+ */
+const FIRST_REQUEST_ID = 2_100_000_000;
+
 const DEPTH_HALTED = 316;
 const DEPTH_RESET = 317;
 const DEPTH_LIMIT = 309;
@@ -64,16 +73,16 @@ const depthLog = debugLog.createLogger("ibkr-gateway");
 /**
  * Read-only market depth over `reqMktDepth`.
  *
- * It keeps its own request ids and books because `IBApiNext.getMarketDepth`
- * leaves a gap where TWS deletes a row and ends the stream on a routine reset.
+ * It keeps its own books because `IBApiNext.getMarketDepth` leaves a gap where
+ * TWS deletes a row and ends the stream on a routine reset.
  * It never changes the market data type, so standard quotes are untouched:
  * IBKR has no delayed depth to fall back to.
  */
 export class IbkrDepthController {
   private readonly streams = new Map<number, DepthStream>();
   private readonly byRequest = new Map<number, DepthStream>();
-  /** Every id asked for on this connection: TWS can answer one after it was cancelled. */
-  private readonly issued = new Set<number>();
+  /** Never goes back, so no id is used twice, on one connection or the next. */
+  private nextRequestId = FIRST_REQUEST_ID;
   private attached: AttachedApi | null = null;
 
   constructor(private readonly runtime: DepthRuntime, private readonly instanceId?: string) {}
@@ -110,9 +119,12 @@ export class IbkrDepthController {
     };
   }
 
-  /** Whether a TWS message belongs to a book, and so not to the console's own status. */
+  /**
+   * Whether a TWS message belongs to a book, and so not to the console's own
+   * status. A cancelled book's id still does: TWS can answer it late.
+   */
   ownsRequest(requestId: number | undefined): boolean {
-    return requestId != null && this.issued.has(requestId);
+    return requestId != null && requestId >= FIRST_REQUEST_ID && requestId < this.nextRequestId;
   }
 
   /** Follows a new Gateway connection, and asks for every open book again each time it comes up. */
@@ -173,7 +185,6 @@ export class IbkrDepthController {
     this.attached?.detach();
     this.attached = null;
     this.byRequest.clear();
-    this.issued.clear();
   }
 
   private async open(stream: DepthStream, config: IbkrGatewayConfig): Promise<void> {
@@ -212,10 +223,9 @@ export class IbkrDepthController {
       }
       stream.priceDivisor = getIbkrPriceDivisor(contract, details);
       if (contract.secType === "FUT") stream.snapshot = { ...stream.snapshot, tick: details.minTick };
-      const request = { id: (attached.api as any).nextReqId as number, smart: contract.exchange === "SMART" };
+      const request = { id: this.nextRequestId++, smart: contract.exchange === "SMART" };
       stream.request = request;
       this.byRequest.set(request.id, stream);
-      this.issued.add(request.id);
       this.awaitRows(stream);
       attached.raw.reqMktDepth(request.id, contract, DEPTH_ROWS, request.smart);
     } catch (error) {
