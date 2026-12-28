@@ -64,7 +64,12 @@ export function useDepthTab({ active, gateway, instanceId, service }: {
     : null;
   useEffect(() => {
     if (!key || !gateway || !service || !contract) return;
-    return service.subscribeDepth(gateway, contract.conId, (snapshot) => setBook({ key, snapshot }));
+    const stop = service.subscribeDepth(gateway, contract.conId, (snapshot) => setBook({ key, snapshot }));
+    return () => {
+      stop();
+      // The same key comes back with the tab, and must not bring these rows with it.
+      setBook(null);
+    };
   }, [key]);
 
   const select = useCallback((next: DepthContract) => {

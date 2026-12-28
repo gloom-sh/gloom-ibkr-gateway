@@ -49,6 +49,7 @@ interface AttachedApi {
 /** A busy book sends hundreds of deltas a second; listeners get the book at most this often. */
 const FRAME_MS = 100;
 const QUIET_MS = 8_000;
+const RECONNECTING = { title: "Reconnecting to IBKR" };
 
 /**
  * Books number their requests from here up. TWS reports an order's error with
@@ -65,7 +66,9 @@ const DEPTH_LIMIT = 309;
 const DEPTH_UNSUPPORTED = 10092;
 const DEPTH_VENUES = 2152;
 const PERMISSION_CODES = new Set([10089, 10090, 10186]);
-/** TWS lost its IBKR session and has it back; 1101 says subscriptions are gone, 1102 that they survived. */
+/** TWS lost its connection to IBKR. Its socket to this process may still be up. */
+const SESSION_LOST_CODES = new Set([1100, 2110]);
+/** TWS has it back; 1101 says subscriptions are gone, 1102 that they survived. */
 const SESSION_RESTORED_CODES = new Set([1101, 1102]);
 
 const depthLog = debugLog.createLogger("ibkr-gateway");
@@ -84,6 +87,12 @@ export class IbkrDepthController {
   /** Never goes back, so no id is used twice, on one connection or the next. */
   private nextRequestId = FIRST_REQUEST_ID;
   private attached: AttachedApi | null = null;
+  /**
+   * TWS said it lost IBKR, and neither a notice nor a row has shown it is back.
+   * It outlives the socket: `IBApiNext` drops that on the same notice and opens
+   * another two seconds later, which can miss the notice that ends the outage.
+   */
+  private sessionLost = false;
 
   constructor(private readonly runtime: DepthRuntime, private readonly instanceId?: string) {}
 
@@ -95,7 +104,7 @@ export class IbkrDepthController {
         conId,
         listeners: new Set(),
         book: new DepthBook(),
-        snapshot: emptyDepth("connecting"),
+        snapshot: this.withoutRows("connecting"),
         priceDivisor: 1,
         request: null,
         generation: 0,
@@ -106,8 +115,9 @@ export class IbkrDepthController {
     // Wrapped, so one listener asking twice holds two places.
     const receive: DepthListener = (snapshot) => listener(snapshot);
     target.listeners.add(receive);
-    if (isNew || target.snapshot.state === "error") {
-      target.snapshot = emptyDepth("connecting");
+    // In an outage the request TWS has may be dead, so a retry asks anew even beside another listener.
+    if (isNew || target.snapshot.state === "error" || this.sessionLost) {
+      target.snapshot = this.withoutRows("connecting");
       void this.open(target, config);
     }
     receive(target.snapshot);
@@ -141,7 +151,13 @@ export class IbkrDepthController {
     ) => this.apply(id, { position, operation, side, price, size, venue });
     const onError = (error: Error, code: number, id: number) => this.handleError(id, code, error?.message ?? "");
     const onInfo = (_message: string, code: number) => {
-      if (SESSION_RESTORED_CODES.has(code) && attached.connected) this.startAll();
+      if (SESSION_LOST_CODES.has(code)) {
+        this.sessionLost = true;
+        this.suspendAll();
+      } else if (SESSION_RESTORED_CODES.has(code)) {
+        this.sessionLost = false;
+        if (attached.connected) this.startAll();
+      }
     };
     raw.on(EventName.updateMktDepth, onDepth);
     raw.on(EventName.updateMktDepthL2, onVenueDepth);
@@ -152,15 +168,8 @@ export class IbkrDepthController {
       const connected = state === ConnectionState.Connected;
       if (connected === attached.connected) return;
       attached.connected = connected;
-      if (connected) {
-        this.startAll();
-        return;
-      }
-      // TWS forgets its requests with the socket, and a book with a gap in it is wrong.
-      for (const stream of this.streams.values()) {
-        this.stop(stream);
-        this.publish(stream, emptyDepth("connecting", { title: "Reconnecting to IBKR" }));
-      }
+      if (connected) this.startAll();
+      else this.suspendAll();
     });
 
     attached.detach = () => {
@@ -178,6 +187,7 @@ export class IbkrDepthController {
       this.stop(stream);
       this.publish(stream, emptyDepth("error", { title: "Disconnected from IBKR." }));
     }
+    this.sessionLost = false;
     this.detach();
   }
 
@@ -207,12 +217,25 @@ export class IbkrDepthController {
     for (const stream of this.streams.values()) void this.start(stream);
   }
 
+  /** The way to IBKR broke. Deltas are lost from here on, and a book with a gap in it is wrong. */
+  private suspendAll(): void {
+    for (const stream of this.streams.values()) {
+      this.stop(stream);
+      this.publish(stream, emptyDepth("connecting", RECONNECTING));
+    }
+  }
+
+  /** What a book shows until its first row. In an outage that is the outage, whatever was asked for. */
+  private withoutRows(state: "connecting" | "loading"): DepthSnapshot {
+    return this.sessionLost ? emptyDepth("connecting", RECONNECTING) : emptyDepth(state);
+  }
+
   private async start(stream: DepthStream): Promise<void> {
     this.stop(stream);
     const { attached } = this;
     if (!attached?.connected) return;
     const generation = stream.generation;
-    this.publish(stream, emptyDepth("loading"));
+    this.publish(stream, this.withoutRows("loading"));
     try {
       const details = await this.runtime.getContractDetails(stream.conId);
       if (stream.generation !== generation || this.attached !== attached) return;
@@ -229,7 +252,8 @@ export class IbkrDepthController {
       this.awaitRows(stream);
       attached.raw.reqMktDepth(request.id, contract, DEPTH_ROWS, request.smart);
     } catch (error) {
-      if (stream.generation === generation) this.fail(stream, "IBKR did not find this contract.", messageOf(error));
+      if (stream.generation !== generation) return;
+      this.fail(stream, this.sessionLost ? "Order book unavailable." : "IBKR did not find this contract.", messageOf(error));
     }
   }
 
@@ -256,6 +280,7 @@ export class IbkrDepthController {
   private apply(requestId: number, delta: DepthDelta): void {
     const stream = this.byRequest.get(requestId);
     if (!stream?.book.apply(delta)) return;
+    this.sessionLost = false;
     clearTimeout(stream.quiet);
     stream.frame ??= setTimeout(() => {
       const { title: _waiting, detail: _reason, ...snapshot } = stream.snapshot;
@@ -267,8 +292,9 @@ export class IbkrDepthController {
     clearTimeout(stream.quiet);
     stream.quiet = setTimeout(() => this.publish(stream, {
       ...stream.snapshot,
+      state: "loading",
       title: "No depth from IBKR yet.",
-      detail: "The market may be closed.",
+      detail: this.sessionLost ? "TWS may still be offline, or the market closed. Press r to ask again." : "The market may be closed.",
     }), QUIET_MS);
   }
 

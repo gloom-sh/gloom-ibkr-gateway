@@ -238,6 +238,64 @@ test("empties the book when the connection drops and asks again when it returns"
   await book.reaches((snapshot) => snapshot.bids[0]?.price === 6072, "the book after the lost session");
 }, 15_000);
 
+const RECONNECTING: DepthSnapshot = { state: "connecting", title: "Reconnecting to IBKR", bids: [], asks: [] };
+
+test.each([1100, 2110])("TWS losing IBKR (%i) ends the book until TWS has it back", async (code) => {
+  const book = await watch(AAPL.conId);
+  const first = await nextRequest(1);
+  tws.venueDepth(first.id, 0, "ARCA", INSERT, BID, 229.9, 100);
+  await book.reaches((snapshot) => snapshot.state === "live", "the book");
+
+  tws.error(-1, code, "Connectivity between IBKR and Trader Workstation has been lost.");
+  expect(await book.reaches((snapshot) => snapshot.state !== "live", "the lost session")).toEqual(RECONNECTING);
+  await until(() => tws.openDepth.size === 0, "the end of the request");
+
+  // `IBApiNext` drops its socket as well and is back in two seconds, with TWS still cut off.
+  const second = await nextRequest(2, 8_000);
+  const opened = await watch(ES_MAR.conId);
+  await nextRequest(3);
+  tws.venueDepth(first.id, 0, "ARCA", INSERT, BID, 1, 1);
+  await Bun.sleep(150);
+  expect(book.last()).toEqual(RECONNECTING);
+  expect(opened.last()).toMatchObject(RECONNECTING);
+
+  tws.error(-1, 1102, "Connectivity between IBKR and Trader Workstation has been restored - data maintained.");
+  await nextRequest(5);
+  const again = tws.depthRequests().slice(3);
+  expect(again.map((request) => request.conId).sort()).toEqual([AAPL.conId, ES_MAR.conId]);
+  expect([...tws.openDepth.keys()].sort()).toEqual(again.map((request) => request.id).sort());
+  tws.venueDepth(second.id, 0, "ARCA", INSERT, BID, 1, 1);
+  tws.venueDepth(again.find((request) => request.conId === AAPL.conId)!.id, 0, "ARCA", INSERT, BID, 228, 10);
+  tws.depth(again.find((request) => request.conId === ES_MAR.conId)!.id, 0, INSERT, BID, 6012.25, 41);
+  expect(rows((await book.reaches((snapshot) => snapshot.state === "live", "the book after the outage")).bids)).toEqual([[228, 10, 10]]);
+  await opened.reaches((snapshot) => snapshot.state === "live", "the book opened in the outage");
+}, 15_000);
+
+test("a book comes back without a restore notice when it is asked for again, or gets rows", async () => {
+  const book = await watch(AAPL.conId);
+  const beside = await watch(AAPL.conId);
+  await nextRequest(1);
+  tws.error(-1, 2110, "Connectivity between Trader Workstation and server is broken. It will be restored automatically.");
+  const silent = await nextRequest(2, 8_000);
+
+  // What `r` does in one of two consoles on this contract.
+  book.stop();
+  const retried = await watch(AAPL.conId);
+  const third = await nextRequest(3);
+  expect(tws.cancelledDepth()).toEqual([silent.id]);
+  await Bun.sleep(150);
+  expect(retried.last()).toEqual(RECONNECTING);
+
+  tws.venueDepth(third.id, 0, "ARCA", INSERT, BID, 229.9, 100);
+  await retried.reaches((snapshot) => snapshot.state === "live", "the retried book");
+  await beside.reaches((snapshot) => snapshot.state === "live", "the book beside it");
+  // Rows say IBKR is back, so the next book is an ordinary one.
+  const next = await watch(ES_MAR.conId);
+  await nextRequest(4);
+  expect(next.last()).toMatchObject({ state: "loading" });
+  expect(next.last()).not.toHaveProperty("title");
+}, 15_000);
+
 test("the desktop view asks the Bun process for the book and shows its refusal", () => {
   const requests: CapabilityStreamSubscription[] = [];
   let stopped = 0;

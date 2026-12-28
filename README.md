@@ -39,6 +39,7 @@ The Depth tab of the IBKR Console shows the live order book of a stock or a date
 
 - The book comes from your own Gateway or TWS and needs your account's depth (Level II) subscription for that exchange. Without one, the tab shows IBKR's refusal. When only some of a stock's venues are missing, the footer names them.
 - A stock's book combines the venues behind SMART routing. A future's book is its own exchange's. Each side has up to 20 rows, or fewer where the exchange publishes fewer.
+- When Gateway or TWS loses its connection to IBKR, the book empties and is asked for again once it is back. `r` asks sooner.
 - IBKR limits how many books an account can have open. The tab holds one, only while it is on screen, and cancels it before it opens the next.
 - It is read-only: rows cannot be picked, and the order keys do nothing on this tab.
 

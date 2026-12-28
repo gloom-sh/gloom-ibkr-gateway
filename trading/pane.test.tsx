@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { act } from "react";
+import { act, useReducer } from "react";
 import { Box } from "gloomberb/ui";
 import {
   PaneFooterBar,
@@ -78,7 +78,7 @@ function stubGateway(cancelled: number[], refuse?: string): void {
 
 const toasts: string[] = [];
 
-function Harness({ paneState = {} }: { paneState?: Record<string, unknown> }) {
+function createHarnessState(paneState: Record<string, unknown>) {
   const config = {
     ...createTestPaneConfig("/tmp/gloom-ibkr-gateway-console", { instanceId: PANE_ID, paneId: "ibkr-trading", binding: { kind: "none" } }),
     brokerInstances: [createGatewayInstance()],
@@ -88,10 +88,16 @@ function Harness({ paneState = {} }: { paneState?: Record<string, unknown> }) {
     createInitialState(config),
   );
   state.focusedPaneId = PANE_ID;
+  return state;
+}
+
+function Harness({ paneState = {} }: { paneState?: Record<string, unknown> }) {
+  const [state, dispatch] = useReducer(appReducer, paneState, createHarnessState);
   return (
     <TestDialogProvider>
       <TestPaneProvider
         state={state}
+        dispatch={dispatch}
         paneId={PANE_ID}
         pluginId="ibkr-gateway"
         runtime={createTestPluginRuntime({ notify: (notification) => { toasts.push(notification.body ?? ""); } })}
@@ -186,4 +192,27 @@ test("the order keys do nothing while the Depth tab is up, with a working order 
   expect(setup!.captureCharFrame()).toBe(book);
   expect(cancelled).toEqual([]);
   expect(toasts).toEqual([]);
+});
+
+test("coming back to the Depth tab starts from an empty book, not the last one", async () => {
+  stubGateway([]);
+  const service = ibkrGatewayManager.getService(INSTANCE_ID);
+  const live = service.subscribeDepth;
+  const contract: DepthContract = { conId: 265598, symbol: "AAPL", secType: "STK", name: "APPLE INC", exchange: "NASDAQ", currency: "USD" };
+  await act(async () => {
+    setup = await testRender(<Harness paneState={{ tab: "depth", depthContracts: [contract] }} />, { width: 84, height: 20 });
+  });
+  await settleFrame(setup!);
+  expect(setup!.captureCharFrame()).toContain("190.40");
+
+  let asked = 0;
+  service.subscribeDepth = () => { asked += 1; return () => {}; };
+  for (const key of ["h", "l"]) {
+    await emitKeypress(setup!, { name: key, sequence: key });
+    await settleFrame(setup!);
+  }
+  service.subscribeDepth = live;
+  expect(asked).toBe(1);
+  expect(setup!.captureCharFrame()).not.toContain("190.40");
+  expect(setup!.captureCharFrame()).toContain("Loading order book");
 });

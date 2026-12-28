@@ -20,7 +20,7 @@ export interface DepthLevel {
 }
 
 export interface DepthSnapshot {
-  /** `connecting` has no Gateway connection, `loading` has asked and has no rows, `error` waits for a retry. */
+  /** `connecting` has no way to IBKR, `loading` has asked and has no rows, `error` waits for a retry. */
   state: "connecting" | "loading" | "live" | "error";
   bids: DepthLevel[];
   asks: DepthLevel[];

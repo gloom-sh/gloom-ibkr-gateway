@@ -63,6 +63,8 @@ export class FakeTws {
   readonly messages: string[][] = [];
   /** What TWS offers for the next order. It counts up from 1 on a new account. */
   nextOrderId = 1;
+  /** The books TWS is sending, by request id: until a cancel, or the end of the connection that asked. */
+  readonly openDepth = new Map<number, Socket>();
   private readonly sockets = new Set<Socket>();
 
   private constructor(private readonly server: Server, private readonly contracts: readonly FakeContract[]) {}
@@ -136,7 +138,10 @@ export class FakeTws {
     let buffer: Buffer = Buffer.alloc(0);
     let greeted = false;
     socket.on("error", () => {});
-    socket.on("close", () => this.sockets.delete(socket));
+    socket.on("close", () => {
+      this.sockets.delete(socket);
+      for (const [id, asker] of this.openDepth) if (asker === socket) this.openDepth.delete(id);
+    });
     socket.on("data", (chunk: Buffer) => {
       buffer = Buffer.concat([buffer, chunk]);
       if (!greeted) {
@@ -170,6 +175,12 @@ export class FakeTws {
         break;
       case REQUEST.placeOrder:
         this.nextOrderId = Math.max(this.nextOrderId, Number(fields[1]) + 1);
+        break;
+      case REQUEST.depth:
+        this.openDepth.set(Number(fields[2]), socket);
+        break;
+      case REQUEST.cancelDepth:
+        this.openDepth.delete(Number(fields[2]));
         break;
       case REQUEST.managedAccounts:
         reply(15, 1, "DU000000");
