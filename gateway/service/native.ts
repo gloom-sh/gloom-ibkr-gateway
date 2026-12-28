@@ -25,6 +25,7 @@ import {
 } from "../account-loaders";
 import { IbkrClientLockManager } from "../client-lock";
 import { bindIbkrConnectionEvents } from "../connection-events";
+import { IbkrDepthController, type DepthListener } from "../depth-controller";
 import { normalizeIbkrContract, normalizeIbkrExpiry } from "../contracts";
 import {
   getIbkrHistoryCapabilities,
@@ -41,6 +42,7 @@ import {
   loadIbkrTickerFinancials,
 } from "../fundamentals";
 import {
+  getIbkrContractDetailsByConId,
   getIbkrPrimaryContractDetails,
   resolveIbkrContract,
   searchIbkrInstruments,
@@ -121,6 +123,7 @@ export class IbkrGatewayService {
   private connectionNote?: string;
   private resolvedConnection: ResolvedIbkrGatewayConnection | null = null;
   private readonly quoteStreamController: IbkrQuoteStreamController;
+  private readonly depthController: IbkrDepthController;
 
   constructor(private readonly instanceId?: string) {
     this.clientLocks = new IbkrClientLockManager(instanceId);
@@ -132,6 +135,10 @@ export class IbkrGatewayService {
       resolveContract: (symbol, exchange, instrument) => this.resolveContract(symbol, exchange, instrument),
       getPrimaryContractDetails: (contract) => this.getPrimaryContractDetails(contract),
       withMarketDataFallback: (operation) => this.withMarketDataFallback(operation),
+    }, instanceId);
+    this.depthController = new IbkrDepthController({
+      connect: (config) => this.connect(config),
+      getContractDetails: (conId) => getIbkrContractDetailsByConId(this.getInstrumentLookupContext(), conId),
     }, instanceId);
   }
 
@@ -185,6 +192,7 @@ export class IbkrGatewayService {
 
   async disconnect(): Promise<void> {
     this.quoteStreamController.teardown();
+    this.depthController.teardown();
     this.api?.disconnect();
     this.api = null;
     this.configKey = null;
@@ -252,6 +260,11 @@ export class IbkrGatewayService {
     onQuote: QuoteStreamListener,
   ): () => void {
     return this.quoteStreamController.subscribe(config, targets, onQuote);
+  }
+
+  /** Streams one contract's order book; read-only. */
+  subscribeDepth(config: IbkrGatewayConfig, conId: number, onDepth: DepthListener): () => void {
+    return this.depthController.subscribe(config, conId, onDepth);
   }
 
   async getTickerFinancials(
@@ -424,7 +437,9 @@ export class IbkrGatewayService {
         this.cachedAccountIds = accountIds;
       },
       updateSnapshot: (snapshot) => this.updateSnapshot(snapshot),
+      isDepthRequest: (requestId) => this.depthController.ownsRequest(requestId),
     });
+    this.depthController.attach(api, this.getRawApi());
   }
 
   private async withMarketDataFallback<T>(operation: () => Promise<T>): Promise<T> {

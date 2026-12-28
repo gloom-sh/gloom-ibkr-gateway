@@ -19,6 +19,8 @@ interface IbkrConnectionEventBinding {
   isAutoMarketData: () => boolean;
   setCachedAccountIds: (accountIds: string[]) => void;
   updateSnapshot: (snapshot: IbkrSnapshot) => void;
+  /** Messages about an order book are the Depth tab's to show, not the profile's status. */
+  isDepthRequest: (requestId: number | undefined) => boolean;
 }
 
 export function bindIbkrConnectionEvents({
@@ -29,6 +31,7 @@ export function bindIbkrConnectionEvents({
   isAutoMarketData,
   setCachedAccountIds,
   updateSnapshot,
+  isDepthRequest,
 }: IbkrConnectionEventBinding): void {
   api.connectionState.subscribe((state) => {
     const snapshot = getSnapshot();
@@ -66,6 +69,7 @@ export function bindIbkrConnectionEvents({
   });
 
   api.error.subscribe((err) => {
+    if (isDepthRequest(err.reqId)) return;
     const code = getIbErrorCode(err);
     const message = getIbErrorMessage(err);
     const snapshot = getSnapshot();

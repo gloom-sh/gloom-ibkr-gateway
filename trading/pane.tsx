@@ -39,6 +39,7 @@ import {
   inferDraftAccountId,
   isMarketDataWarning,
 } from "../trade/utils";
+import { useDepthTab } from "./depth";
 import {
   buildAccountStatItems,
   TRADING_CONSOLE_TABS,
@@ -296,7 +297,7 @@ export function TradingPane({ focused, width, height }: PaneProps) {
 
   const hasProfile = Boolean(selectedInstance && isGatewayMode);
   const [storedTab, setTab] = usePluginPaneState<TradingConsoleTab>("tab", "orders");
-  const tab: TradingConsoleTab = storedTab === "executions" ? "executions" : "orders";
+  const tab = TRADING_CONSOLE_TABS.find((entry) => entry.value === storedTab)?.value ?? "orders";
   // Without a profile every tab would show the same empty state.
   const tabsInHeader = usePaneHeaderTabs(hasProfile ? {
     tabs: TRADING_CONSOLE_TABS,
@@ -306,23 +307,33 @@ export function TradingPane({ focused, width, height }: PaneProps) {
     keyboardNavigation: false,
   } : null);
   const ordersTab = hasProfile && tab === "orders";
+  const depthTab = hasProfile && tab === "depth";
+  const depth = useDepthTab({
+    active: depthTab,
+    gateway: isGatewayMode ? normalizedConfig?.gateway : undefined,
+    instanceId: selectedInstance?.id,
+    service: gatewayService,
+  });
 
   const footerActionsRef = useRef<{
     chooseBrokerInstance: () => Promise<void>;
     chooseAccount: () => Promise<void>;
     openSelectedOrder: () => void;
     cancelSelectedOrder: () => Promise<void>;
+    chooseContract: () => void;
   }>({
     chooseBrokerInstance: async () => {},
     chooseAccount: async () => {},
     openSelectedOrder: () => {},
     cancelSelectedOrder: async () => {},
+    chooseContract: () => {},
   });
   footerActionsRef.current = {
     chooseBrokerInstance,
     chooseAccount,
     openSelectedOrder,
     cancelSelectedOrder,
+    chooseContract: depth.choose,
   };
 
   const message = tradeState.lastError
@@ -335,6 +346,8 @@ export function TradingPane({ focused, width, height }: PaneProps) {
       ? "warning" as const
       : "muted" as const;
 
+  const missingVenues = depthTab ? depth.snapshot?.missingVenues : undefined;
+
   usePaneFooter("ibkr-trading-pane", () => {
     // Without a profile the body already says what is missing.
     if (!hasProfile) return { info: [], hints: [] };
@@ -346,7 +359,13 @@ export function TradingPane({ focused, width, height }: PaneProps) {
     if (tradeState.busy) parts.push({ text: "working...", tone: "muted" });
     if (message) parts.push({ text: message, tone: messageTone });
     return {
-      info: [{ id: "status", parts }],
+      info: [
+        ...(missingVenues ? [{
+          id: "missing-venues",
+          parts: [{ text: `No depth permission for ${missingVenues}`, tone: "warning" as const }],
+        }] : []),
+        { id: "status", parts },
+      ],
       hints: [
         {
           id: "profile",
@@ -355,14 +374,16 @@ export function TradingPane({ focused, width, height }: PaneProps) {
           disabled: Boolean(lockedBrokerInstanceId),
           onPress: () => footerActionsRef.current.chooseBrokerInstance().catch(() => {}),
         },
-        { id: "account", key: "a", label: "ccount", onPress: () => footerActionsRef.current.chooseAccount().catch(() => {}) },
+        depthTab
+          ? { id: "contract", key: "s", label: "contract", onPress: () => footerActionsRef.current.chooseContract() }
+          : { id: "account", key: "a", label: "ccount", onPress: () => footerActionsRef.current.chooseAccount().catch(() => {}) },
         ...(ordersTab && selectedOrder ? [
           { id: "modify", key: "m", label: "odify", onPress: () => footerActionsRef.current.openSelectedOrder() },
           { id: "cancel", key: "c", label: "ancel", onPress: () => footerActionsRef.current.cancelSelectedOrder().catch(() => {}) },
         ] : []),
       ],
     };
-  }, [displayStatusState, hasProfile, lockedBrokerInstanceId, message, messageTone, ordersTab, selectedOrder, tradeState.busy]);
+  }, [depthTab, displayStatusState, hasProfile, lockedBrokerInstanceId, message, messageTone, missingVenues, ordersTab, selectedOrder, tradeState.busy]);
 
   useShortcut((event) => {
     if (!focused) return;
@@ -391,16 +412,23 @@ export function TradingPane({ focused, width, height }: PaneProps) {
     switch (event.name) {
       case "r":
         refresh().catch(() => {});
+        if (depthTab) depth.retry();
         break;
       case "i":
         chooseBrokerInstance().catch(() => {});
         break;
       case "a":
-        chooseAccount().catch(() => {});
+        if (!depthTab) chooseAccount().catch(() => {});
         break;
-      case "m":
+      case "s":
+        if (depthTab) depth.choose();
+        break;
       case "return":
       case "enter":
+        if (depthTab) depth.pressButton();
+        if (ordersTab) openSelectedOrder();
+        break;
+      case "m":
         if (ordersTab) openSelectedOrder();
         break;
       case "c":
@@ -419,17 +447,21 @@ export function TradingPane({ focused, width, height }: PaneProps) {
     return instrument ? resolveTickerFinancialsForInstrument(instrument)?.quote ?? null : null;
   }, [tickers]);
 
+  const profileFilter = buildProfileFilter({
+    gatewayInstances,
+    selectedInstance,
+    lockedBrokerInstanceId,
+    onChange: selectBrokerInstance,
+    controlRef: profileControl,
+  });
+
   return (
     <TradingPaneView
+      depth={depth}
       emptyTitle={hasProfile ? undefined : gatewayRequiredMessage}
-      filters={[
-        buildProfileFilter({
-          gatewayInstances,
-          selectedInstance,
-          lockedBrokerInstanceId,
-          onChange: selectBrokerInstance,
-          controlRef: profileControl,
-        }),
+      // A book belongs to no account.
+      filters={depthTab ? [profileFilter, depth.filter] : [
+        profileFilter,
         buildAccountFilter({
           accounts: availableAccounts,
           accountId: tradeState.accountId,
