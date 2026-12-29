@@ -13,7 +13,7 @@ import {
 import { useDialog, type PromptContext } from "gloomberb/dialog";
 import { formatMarketPrice, formatMarketQuantity } from "gloomberb/market-data";
 import { usePaneVisible, usePluginPaneState } from "gloomberb/react";
-import { blendHex, colors } from "gloomberb/theme";
+import { blendHex, colors, priceColor } from "gloomberb/theme";
 import { Box, Text } from "gloomberb/ui";
 import { ChoiceDialog, InputDialog } from "gloom-ibkr/dialogs";
 import type { IbkrGatewayConfig } from "gloom-ibkr/gateway-types";
@@ -244,7 +244,7 @@ export function DepthLadder({ depth, filters, width, height }: {
         ? { text: price(spread, column.width), value: spread, color: colors.textDim }
         : { text: "" };
     }
-    const tone = side === "bid" ? colors.positive : colors.negative;
+    const tone = priceColor(side === "bid" ? 1 : -1);
     switch (column.id) {
       case "price":
         return { text: price(level.price, column.width), value: level.price, color: tone };
